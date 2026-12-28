@@ -91,6 +91,14 @@ class Module:
 
 
 @dataclass
+class BigInt:
+    value: int
+
+    def __repr__(self):
+        return f"{self.value}n"
+
+
+@dataclass
 class RegExp:
     pattern: str
     bytecode: bytes
@@ -225,7 +233,7 @@ class Reader:
             return items
         if tag == 10:  # bigint, two's complement little endian
             raw = self.read(self.leb128())
-            return int.from_bytes(raw, "little", signed=True) if raw else 0
+            return BigInt(int.from_bytes(raw, "little", signed=True) if raw else 0)
         if tag == 12:
             return self.function()
         if tag == 13:

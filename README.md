@@ -7,7 +7,8 @@ built by [zelythur-lab](https://github.com/zelythur-lab).
 > (v0.3) and advanced syntax (v0.4: try/catch/finally, closures,
 > classes, async/await, generators) and modules/edge syntax
 > (v0.5: import/export, destructuring, spread, optional chaining,
-> default/rest parameters)
+> default/rest parameters), verified by a round-trip corpus
+> (v0.6: 11 samples, `tools/roundtrip.py`)
 > recovery work on QuickJS-NG 0.19 bytecode (BC_VERSION 30).
 
 ## Usage

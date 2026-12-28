@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 
 from .disasm import disassemble
-from .parser import Function, Module, RegExp
+from .parser import BigInt, Function, Module, RegExp
 
 # JS operator precedence, higher binds tighter
 BINARY = {
@@ -72,6 +72,8 @@ def literal(value) -> Expr:
             for k, v in value.items()
         )
         return Expr("{" + inner + "}")
+    if isinstance(value, BigInt):
+        return Expr(f"{value.value}n")
     if isinstance(value, RegExp):
         return Expr(f"/{value.pattern}/")
     return Expr(f"/* {value!r} */")
@@ -154,6 +156,35 @@ def _process(frame, instructions, lo, hi, indent, loops):
             i += 1
             continue
         ins = instructions[i]
+
+        # for-of / for-in: <src>; for_of_start; goto Lnext;
+        # put_loc var; body; Lnext: for_of_next; if_false Lbody; drop...
+        if ins.name in ("for_of_start", "for_in_start") and i + 2 < hi \
+                and instructions[i + 1].name.startswith("goto"):
+            next_idx = by_offset.get(instructions[i + 1].operands[0], hi)
+            put_ins = instructions[i + 2]
+            var_name = _put_target(frame, put_ins)
+            src = frame.pop()
+            body = _process(frame, instructions, i + 3, next_idx, indent,
+                            loops + [{"head": instructions[i + 2].offset,
+                                      "end": -1, "continue": -1}])
+            kind = "const"
+            vd_idx = frame.func.arg_count + put_ins.operands[0]
+            if vd_idx < len(frame.func.vardefs) and \
+                    not frame.func.vardefs[vd_idx].is_const:
+                kind = "let"
+            op = "of" if ins.name == "for_of_start" else "in"
+            statements.append(f"for ({kind} {var_name} {op} {src.text}) {{")
+            statements.extend("  " + b for b in body)
+            statements.append("}")
+            # skip for_of_next, if_false, drop(s), iterator_close
+            j = next_idx
+            while j < hi and instructions[j].name in (
+                    "for_of_next", "for_in_next", "drop", "iterator_close") \
+                    or (j < hi and instructions[j].name.startswith("if_false")):
+                j += 1
+            i = j
+            continue
 
         # module function hoisting guard: push_this; if_false L; ...
         if ins.name == "push_this" and i + 1 < hi \
@@ -656,6 +687,18 @@ def _exec_one(frame, instructions, i, indent, statements):
 
     if name.startswith("push_") and name[5:].isdigit():
         frame.stack.append(Expr(name[5:]))
+    elif name == "push_empty_string":
+        frame.stack.append(Expr('""'))
+    elif name == "push_bigint_i32":
+        frame.stack.append(Expr(f"{ops[0]}n"))
+    elif name == "regexp":
+        frame.pop()  # compiled bytecode
+        pattern = frame.pop()
+        try:
+            raw = json.loads(pattern.text)
+        except Exception:
+            raw = pattern.text.strip('"')
+        frame.stack.append(Expr("/" + raw.replace("/", "\\/") + "/"))
     elif name == "push_minus1":
         frame.stack.append(Expr("-1", prec=15))
     elif name in ("push_i8", "push_i16", "push_i32"):
@@ -823,7 +866,7 @@ def _exec_one(frame, instructions, i, indent, statements):
         ctor = frame.pop()
         frame.stack.append(Expr(
             f"new {ctor.wrap(18)}({', '.join(a.text for a in args)})", 18))
-    elif name in ("to_propkey", "to_object"):
+    elif name in ("to_propkey", "to_object", "set_name"):
         pass  # identity for source recovery
     elif name == "is_undefined":
         operand = frame.pop()
@@ -914,7 +957,16 @@ def _exec_one(frame, instructions, i, indent, statements):
                             "async function*": "async *"}.get(prefix, "")
                     text = f"{kind}{ops[0]}{rest}"
                 break
-        if proto.props is not None:
+        if ops[1] == 1:
+            text = "get " + text
+        elif ops[1] == 2:
+            text = "set " + text
+        if proto.text.startswith("class "):
+            text = "static " + text
+            if proto.props is not None:
+                proto.props.insert(len(proto.props) - 1, text)
+                _refresh_class_text(frame, proto)
+        elif proto.props is not None:
             proto.props.insert(len(proto.props) - 1, text)
             _refresh_class_text(frame, proto)
         frame.stack.append(proto)
@@ -928,8 +980,10 @@ def _exec_one(frame, instructions, i, indent, statements):
 
 
 def _refresh_class_text(frame, proto):
-    # the class Expr sits below the prototype marker on the stack
-    for expr in frame.stack:
+    candidates = list(frame.stack)
+    if proto.text.startswith("class "):
+        candidates.append(proto)
+    for expr in candidates:
         if expr.props is proto.props and expr.text.startswith("class "):
             members = [m for m in proto.props if isinstance(m, str)]
             meta = [m for m in proto.props if isinstance(m, tuple)][0]
@@ -964,7 +1018,8 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         frame.statements.append(f"/* {name} */ {value.text};")
         return
     if target == "<ret>":
-        frame.statements.append(f"{value.text};")
+        if value.text != "undefined":
+            frame.statements.append(f"{value.text};")
         return
     if target == "this" or target.startswith("<"):
         return
