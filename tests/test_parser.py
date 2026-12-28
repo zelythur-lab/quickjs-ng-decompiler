@@ -55,3 +55,17 @@ class TestParse(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDecompile(unittest.TestCase):
+    def test_straight_line_recovery(self):
+        from quickjs_ng_decompiler.decompiler import decompile
+
+        parsed = parse(SAMPLE)
+        reader = Reader(SAMPLE)
+        reader.atoms = parsed.atoms
+        source = decompile(parsed.root, reader.resolve_atom_index)
+        self.assertIn("function add(a, b) {", source)
+        self.assertIn("const result = a + b;", source)
+        self.assertIn("return result * 2;", source)
+        self.assertIn('print(add(1, 2), greet("zelythur"));', source)

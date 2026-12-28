@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from .decompiler import decompile
 from .disasm import format_root
 from .parser import ParseError, Reader, parse
 
@@ -15,6 +16,8 @@ def main(argv=None) -> int:
         description="Disassemble QuickJS-NG bytecode (decompiler WIP)",
     )
     ap.add_argument("file", help="bytecode file produced by qjsc -b")
+    ap.add_argument("-d", "--decompile", action="store_true",
+                    help="print recovered JavaScript instead of disassembly")
     args = ap.parse_args(argv)
     with open(args.file, "rb") as fh:
         data = fh.read()
@@ -30,7 +33,10 @@ def main(argv=None) -> int:
     )
     reader = Reader(data)
     reader.atoms = parsed.atoms
-    print(format_root(parsed.root, reader.resolve_atom_index))
+    if args.decompile:
+        print(decompile(parsed.root, reader.resolve_atom_index))
+    else:
+        print(format_root(parsed.root, reader.resolve_atom_index))
     return 0
 
 

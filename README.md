@@ -3,8 +3,9 @@
 A decompiler for [QuickJS-NG](https://github.com/quickjs-ng/quickjs) bytecode,
 built by [zelythur-lab](https://github.com/zelythur-lab).
 
-> Status: work in progress. The parser and disassembler (v0.1) work on
-> QuickJS-NG 0.19 bytecode (BC_VERSION 30); source recovery is next.
+> Status: work in progress. The parser, disassembler (v0.1) and straight-line source
+> recovery (v0.2) work on QuickJS-NG 0.19 bytecode (BC_VERSION 30);
+> control-flow recovery (if/loops) is next.
 
 ## Usage
 
@@ -12,6 +13,7 @@ built by [zelythur-lab](https://github.com/zelythur-lab).
 qjsc -b -s -s -o app.qbc app.js   # compile with QuickJS-NG, stripped
 pip install .                     # or: PYTHONPATH=src python3 -m quickjs_ng_decompiler
 qngdec app.qbc                    # print functions, constants, instructions
+qngdec -d app.qbc                 # print recovered JavaScript
 ```
 
 ## Why
