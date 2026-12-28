@@ -69,3 +69,13 @@ class TestDecompile(unittest.TestCase):
         self.assertIn("const result = a + b;", source)
         self.assertIn("return result * 2;", source)
         self.assertIn('print(add(1, 2), greet("zelythur"));', source)
+
+    def test_if_recovery(self):
+        from quickjs_ng_decompiler.decompiler import decompile
+
+        parsed = parse(SAMPLE)
+        reader = Reader(SAMPLE)
+        reader.atoms = parsed.atoms
+        source = decompile(parsed.root, reader.resolve_atom_index)
+        self.assertIn("if (name) {", source)
+        self.assertNotIn("unsupported", source)

@@ -113,187 +113,470 @@ class _Frame:
         return f"var_ref{idx}"
 
 
+def _negate(cond: Expr) -> str:
+    flips = {"===": "!==", "!==": "===", "==": "!=", "!=": "==",
+             "<=": ">", ">=": "<", "<": ">=", ">": "<="}
+    for op, flipped in flips.items():
+        marker = f" {op} "
+        if marker in cond.text and cond.prec == 10 or (
+            marker in cond.text and cond.prec == 9
+        ):
+            return cond.text.replace(marker, f" {flipped} ", 1)
+    if cond.text.startswith("!") and cond.prec == 15:
+        return cond.text[1:]
+    return f"!({cond.text})"
+
+
+def _is_jump(name: str) -> bool:
+    return name.startswith(("if_false", "if_true", "goto"))
+
+
+def _process(frame, instructions, lo, hi, indent, loops):
+    """Process instructions[lo:hi], return statement lines (unindented
+    relative to indent; caller adds padding for block contents)."""
+    statements: list[str] = []
+    by_offset = {ins.offset: idx for idx, ins in enumerate(instructions)}
+    # loop heads: targets of backward gotos inside this range
+    loop_heads = {}
+    for idx in range(lo, hi):
+        ins = instructions[idx]
+        if _is_jump(ins.name) and ins.operands:
+            target = ins.operands[0]
+            if target < ins.offset and target in by_offset:
+                loop_heads.setdefault(by_offset[target], []).append(idx)
+
+    i = lo
+    while i < hi:
+        ins = instructions[i]
+
+        if i in loop_heads:
+            i = _process_loop(frame, instructions, i, loop_heads[i], hi,
+                              indent, loops, statements, by_offset)
+            continue
+
+        # short-circuit: dup; if_false/if_true L; drop; rhs; L:
+        if (
+            ins.name == "dup" and i + 2 < hi
+            and instructions[i + 1].name.startswith(("if_false", "if_true"))
+            and instructions[i + 2].name == "drop"
+        ):
+            jump = instructions[i + 1]
+            target_idx = by_offset.get(jump.operands[0], hi)
+            lhs = frame.pop()
+            rhs_statements = _process(frame, instructions, i + 3, target_idx,
+                                      indent, loops)
+            rhs = frame.pop()
+            op = "&&" if jump.name.startswith("if_false") else "||"
+            prec = 5 if op == "&&" else 4
+            frame.stack.append(Expr(
+                f"{lhs.wrap(prec)} {op} {rhs.wrap(prec + 1)}", prec))
+            statements.extend(rhs_statements)
+            i = target_idx
+            continue
+
+        if ins.name.startswith(("if_false", "if_true")):
+            i = _process_conditional(frame, instructions, i, hi, indent,
+                                     loops, statements, by_offset)
+            continue
+
+        if ins.name.startswith("goto"):
+            target = ins.operands[0]
+            if loops and target == loops[-1]["end"]:
+                statements.append("break;")
+            elif loops and target in (loops[-1]["head"], loops[-1].get("continue")):
+                statements.append("continue;")
+            elif target >= (instructions[hi].offset if hi < len(instructions) else 1 << 30):
+                return statements
+            else:
+                statements.append(f"/* goto {target:04x} */")
+            i += 1
+            continue
+
+        i = _exec_one(frame, instructions, i, indent, statements)
+    return statements
+
+
+def _process_conditional(frame, instructions, i, hi, indent, loops,
+                         statements, by_offset):
+    ins = instructions[i]
+    target = ins.operands[0]
+    target_idx = by_offset.get(target, hi)
+    cond = frame.pop()
+    is_false_jump = ins.name.startswith("if_false")
+    if target_idx <= i:
+        statements.append(f"/* backward jump {ins.name} {target:04x} */")
+        return i + 1
+
+    # if (cond) break/continue inside a loop
+    if loops and target in (loops[-1]["end"], loops[-1]["head"],
+                            loops[-1].get("continue")):
+        action = "break" if target == loops[-1]["end"] else "continue"
+        text = cond.text if not is_false_jump else _negate(cond)
+        statements.append(f"if ({text}) {action};")
+        return i + 1
+
+    # else branch? instruction right before target is goto past it
+    else_end_idx = None
+    if lo_is_goto(instructions, target_idx - 1, i):
+        goto_ins = instructions[target_idx - 1]
+        if goto_ins.operands[0] > target:
+            else_end_idx = by_offset.get(goto_ins.operands[0], hi)
+
+    base_stack = list(frame.stack)
+    if else_end_idx is not None:
+        then_stmts = _process(frame, instructions, i + 1, target_idx - 1,
+                              indent, loops)
+        then_stack = list(frame.stack)
+        frame.stack = list(base_stack)
+        else_stmts = _process(frame, instructions, target_idx, else_end_idx,
+                              indent, loops)
+        else_stack = list(frame.stack)
+        # ternary: both branches leave exactly one value, no statements
+        if (
+            not then_stmts and not else_stmts
+            and len(then_stack) == len(base_stack) + 1
+            and len(else_stack) == len(base_stack) + 1
+        ):
+            then_expr, else_expr = then_stack[-1], else_stack[-1]
+            if not is_false_jump:
+                then_expr, else_expr = else_expr, then_expr
+            frame.stack = base_stack + [Expr(
+                f"{cond.wrap(4)} ? {then_expr.text} : {else_expr.text}", 3)]
+            return else_end_idx
+        frame.stack = base_stack
+        cond_text = cond.text if is_false_jump else _negate(cond)
+        statements.append(f"if ({cond_text}) {{")
+        statements.extend("  " + s for s in then_stmts)
+        statements.append("} else {")
+        statements.extend("  " + s for s in else_stmts)
+        statements.append("}")
+        return else_end_idx
+
+    then_stmts = _process(frame, instructions, i + 1, target_idx, indent, loops)
+    frame.stack = base_stack
+    cond_text = cond.text if is_false_jump else _negate(cond)
+    statements.append(f"if ({cond_text}) {{")
+    statements.extend("  " + s for s in then_stmts)
+    statements.append("}")
+    return target_idx
+
+
+def lo_is_goto(instructions, idx, after):
+    return idx > after and instructions[idx].name.startswith("goto")
+
+
+def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
+                  loops, statements, by_offset):
+    head_offset = instructions[head_idx].offset
+    back_idx = max(back_gotos)
+    # do-while: backward conditional jump at the tail
+    if instructions[back_idx].name.startswith(("if_true", "if_false")):
+        end_offset = instructions[back_idx].offset + instructions[back_idx].size
+        loop_ctx = {"head": head_offset, "end": end_offset,
+                    "continue": head_offset}
+        body = _process(frame, instructions, head_idx, back_idx, indent,
+                        loops + [loop_ctx])
+        cond = frame.pop()
+        if instructions[back_idx].name.startswith("if_false"):
+            cond_text = _negate(cond)
+        else:
+            cond_text = cond.text
+        statements.append("do {")
+        statements.extend("  " + s for s in body)
+        statements.append(f"}} while ({cond_text});")
+        return back_idx + 1
+    # condition jump: first conditional jump from head whose target is
+    # past the backward goto (the loop exit)
+    cond_jump_idx = None
+    for idx in range(head_idx, back_idx):
+        ins = instructions[idx]
+        if ins.name.startswith(("if_false", "if_true")) and \
+                ins.operands[0] > instructions[back_idx].offset:
+            cond_jump_idx = idx
+            break
+    if cond_jump_idx is None:
+        # infinite loop: for (;;) { body }
+        body = _process(frame, instructions, head_idx, back_idx, indent,
+                        loops + [{"head": head_offset, "end": -1,
+                                  "continue": head_offset}])
+        statements.append("for (;;) {")
+        statements.extend("  " + s for s in body)
+        statements.append("}")
+        return back_idx + 1
+
+    cond_jump = instructions[cond_jump_idx]
+    end_offset = cond_jump.operands[0]
+    end_idx = by_offset.get(end_offset, hi)
+
+    # evaluate condition expression
+    _process(frame, instructions, head_idx, cond_jump_idx, indent, loops)
+    cond = frame.pop()
+    if cond_jump.name.startswith("if_true"):
+        cond_text = _negate(cond)
+    else:
+        cond_text = cond.text
+
+    body_lo = cond_jump_idx + 1
+    # continue target: a jump inside the body landing in its tail;
+    # the tail from there to the backward goto is the increment
+    continue_offset = None
+    for idx in range(body_lo, back_idx):
+        ins = instructions[idx]
+        if _is_jump(ins.name) and ins.operands:
+            t = ins.operands[0]
+            if instructions[body_lo].offset < t < instructions[back_idx].offset \
+                    and t != head_offset:
+                # candidate only if it is past the body's own statements:
+                # take the smallest such target that other jumps also use
+                if continue_offset is None or t < continue_offset:
+                    # ignore jumps that are part of nested ifs: their target
+                    # is followed by more body code, not just increment+goto;
+                    # heuristic: increment region is short (<= 6 instructions)
+                    t_idx = by_offset.get(t)
+                    if t_idx is not None and back_idx - t_idx <= 6:
+                        continue_offset = t
+    if continue_offset is None:
+        # increment tail pattern (get/post_inc/put/drop) with no continue
+        # jumping to the head: safe to present as a for-loop increment
+        has_continue = any(
+            _is_jump(instructions[k].name) and instructions[k].operands
+            and instructions[k].operands[0] == head_offset
+            for k in range(body_lo, back_idx)
+        )
+        tail = instructions[max(body_lo, back_idx - 4):back_idx]
+        if not has_continue and len(tail) == 4 \
+                and tail[1].name in ("post_inc", "post_dec") \
+                and tail[2].name.startswith("put_") and tail[3].name == "drop":
+            continue_offset = tail[0].offset
+    body_hi = by_offset[continue_offset] if continue_offset else back_idx
+
+    loop_ctx = {"head": head_offset, "end": end_offset,
+                "continue": continue_offset or head_offset}
+    body = _process(frame, instructions, body_lo, body_hi, indent,
+                    loops + [loop_ctx])
+
+    increment_stmts = []
+    if continue_offset:
+        increment_stmts = _process(frame, instructions, body_hi, back_idx,
+                                   indent, loops + [loop_ctx])
+
+    # for-loop form if previous statement initializes the increment var
+    init = None
+    if increment_stmts and statements:
+        inc_text = increment_stmts[-1].rstrip(";")
+        var = re.split(r"[^A-Za-z0-9_$]", inc_text)[0]
+        prev = statements[-1]
+        if re.match(rf"(let|var|const) {re.escape(var)} = ", prev) or \
+                re.match(rf"{re.escape(var)} = ", prev):
+            init = prev.rstrip(";")
+            statements.pop()
+    if init is not None:
+        inc = "; ".join(s.rstrip(";") for s in increment_stmts)
+        statements.append(f"for ({init}; {cond_text}; {inc}) {{")
+        statements.extend("  " + s for s in body)
+        statements.append("}")
+    elif increment_stmts:
+        statements.append(f"while ({cond_text}) {{")
+        statements.extend("  " + s for s in body)
+        statements.extend("  " + s for s in increment_stmts)
+        statements.append("}")
+    else:
+        statements.append(f"while ({cond_text}) {{")
+        statements.extend("  " + s for s in body)
+        statements.append("}")
+    return end_idx
+
+
 def _function_source(func: Function, resolve_atom, indent: int) -> list[str]:
-    pad = "  " * indent
     frame = _Frame(func, resolve_atom)
     instructions = disassemble(func, resolve_atom)
-    i = 0
-    while i < len(instructions):
-        ins = instructions[i]
-        name, ops = ins.name, ins.operands
-        nxt = instructions[i + 1] if i + 1 < len(instructions) else None
+    statements = _process(frame, instructions, 0, len(instructions),
+                          indent, [])
+    pad = "  " * indent
+    return [pad + stmt for stmt in statements]
 
-        # assignment pattern: dup; put_X; drop  ->  X = expr;
-        if (
-            name == "dup" and nxt is not None
-            and nxt.name.startswith("put_")
-            and i + 2 < len(instructions)
-            and instructions[i + 2].name in ("drop", "put_loc", "put_loc0")
-        ):
-            value = frame.pop()
-            target = _put_target(frame, nxt)
-            if target is not None:
-                frame.statements.append(f"{target} = {value.text};")
-                i += 3
-                continue
 
-        if name.startswith("push_") and name[5:].isdigit():
-            frame.stack.append(Expr(name[5:]))
-        elif name in ("push_i8", "push_i16", "push_i32"):
-            frame.stack.append(Expr(str(ops[0])))
-        elif name in ("push_const", "push_const8", "fclosure", "fclosure8"):
-            const = func.cpool[ops[0]] if ops[0] < len(func.cpool) else None
-            if isinstance(const, Function):
-                frame.stack.append(Expr(
-                    _function_expr(const, resolve_atom, indent), prec=3))
-            else:
-                frame.stack.append(literal(const))
-        elif name == "push_atom_value":
-            frame.stack.append(literal(ops[0]))
-        elif name in ("undefined", "null", "push_false", "push_true", "push_this"):
-            frame.stack.append(Expr({
-                "undefined": "undefined", "null": "null",
-                "push_false": "false", "push_true": "true",
-                "push_this": "this",
-            }[name]))
-        elif name in BINARY:
-            op, prec = BINARY[name]
-            right, left = frame.pop(), frame.pop()
-            # ** is right-associative and rejects unary left operand
-            left_min = prec + 1 if name == "pow" else prec
+def _exec_one(frame, instructions, i, indent, statements):
+    """Execute one straight-line instruction; return next index."""
+    func = frame.func
+    resolve_atom = frame.resolve_atom
+    frame.statements = statements
+    ins = instructions[i]
+    name, ops = ins.name, ins.operands
+    nxt = instructions[i + 1] if i + 1 < len(instructions) else None
+
+    # assignment pattern: dup; put_X; drop  ->  X = expr;
+    if (
+        name == "dup" and nxt is not None
+        and nxt.name.startswith("put_")
+        and i + 2 < len(instructions)
+        and instructions[i + 2].name in ("drop", "put_loc", "put_loc0")
+    ):
+        value = frame.pop()
+        target = _put_target(frame, nxt)
+        if target is not None:
+            frame.statements.append(f"{target} = {value.text};")
+            return i + 3
+
+    if name.startswith("push_") and name[5:].isdigit():
+        frame.stack.append(Expr(name[5:]))
+    elif name == "push_minus1":
+        frame.stack.append(Expr("-1", prec=15))
+    elif name in ("push_i8", "push_i16", "push_i32"):
+        frame.stack.append(Expr(str(ops[0])))
+    elif name in ("push_const", "push_const8", "fclosure", "fclosure8"):
+        const = func.cpool[ops[0]] if ops[0] < len(func.cpool) else None
+        if isinstance(const, Function):
             frame.stack.append(Expr(
-                f"{left.wrap(left_min)} {op} {right.wrap(prec + 1)}", prec))
-        elif name in UNARY:
-            operand = frame.pop()
-            frame.stack.append(Expr(f"{UNARY[name]}{operand.wrap(15)}", 15))
-        elif name in ("inc", "dec"):
-            operand = frame.pop()
-            frame.stack.append(Expr(
-                f"{operand.wrap(15)}{'++' if name == 'inc' else '--'}", 15))
-        elif name in ("post_inc", "post_dec"):
-            operand = frame.pop()
-            suffix = "++" if name == "post_inc" else "--"
-            # statement form: post_inc; put_X; set_loc <ret>  ->  X++;
-            if (
-                nxt is not None and nxt.name.startswith("put_")
-                and _put_target(frame, nxt) == operand.text
-            ):
-                frame.statements.append(f"{operand.text}{suffix};")
-                i += 2
-                if i < len(instructions) and instructions[i].name.startswith(
-                    ("set_loc", "put_loc")
-                ) and _put_target(frame, instructions[i]) == "<ret>":
-                    i += 1
-                continue
-            frame.stack.append(Expr(f"{operand.wrap(15)}{suffix}", 15))
-            frame.stack.append(operand)
-        elif name.startswith(("get_arg", "get_loc", "get_var_ref")):
-            kind = "arg" if "_arg" in name else "loc" if "_loc" in name else "var_ref"
-            if name == "get_loc0_loc1":
-                frame.stack.append(Expr(frame.loc_name(0)))
-                frame.stack.append(Expr(frame.loc_name(1)))
-            else:
-                idx = ops[0]
-                frame.stack.append(Expr(getattr(frame, f"{kind}_name")(idx)))
-        elif name in ("get_var", "get_var_undef"):
-            frame.stack.append(Expr(str(ops[0])))
-        elif name.startswith(("put_arg", "put_loc", "put_var_ref")) or name in (
-            "put_var", "put_var_init",
-        ):
-            value = frame.pop()
-            _emit_put(frame, ins, value)
-        elif name.startswith(("set_arg", "set_loc", "set_var_ref")) and name != "set_loc_uninitialized":
-            value = frame.pop()
-            target = _put_target(frame, ins)
-            if target == "<ret>":
-                frame.statements.append(f"{value.text};")
-            elif target is not None:
-                frame.stack.append(Expr(f"{target} = {value.text}", prec=3))
-            else:
-                frame.stack.append(value)
-        elif name == "set_loc_uninitialized":
-            pass
-        elif name == "check_define_var":
-            pass
-        elif name == "define_var":
-            kind = {0: "var", 64: "var", 128: "const", 130: "let"}.get(ops[1], "var")
-            frame.declared[str(ops[0])] = kind
-        elif name == "define_func":
-            value = frame.pop()
-            frame.statements.append(value.text.rstrip(";"))
-        elif name == "object":
-            frame.stack.append(Expr("{}", props=[]))
-        elif name == "define_field":
-            value, obj = frame.pop(), frame.pop()
-            if obj.props is not None:
-                key = str(ops[0])
-                key_text = key if IDENT.match(key) else json.dumps(key)
-                obj.props.append(f"{key_text}: {value.text}")
-                obj.text = "{" + ", ".join(obj.props) + "}"
-                frame.stack.append(obj)
-            else:
-                frame.stack.append(Expr(f"/* define_field {ops[0]} */"))
-        elif name == "array_from":
-            items = frame.pop_n(ops[0])
-            frame.stack.append(Expr(
-                "[" + ", ".join(e.text for e in items) + "]"))
-        elif name in ("get_field", "get_field2"):
-            obj = frame.pop()
-            member = Expr(f"{obj.wrap(18)}.{ops[0]}", 18)
-            if name == "get_field2":
-                frame.stack.append(obj)
-            frame.stack.append(member)
-        elif name == "get_array_el":
-            index, obj = frame.pop(), frame.pop()
-            frame.stack.append(Expr(f"{obj.wrap(18)}[{index.text}]", 18))
-        elif name == "get_length":
-            obj = frame.pop()
-            frame.stack.append(Expr(f"{obj.wrap(18)}.length", 18))
-        elif name == "put_field":
-            value, obj = frame.pop(), frame.pop()
-            frame.statements.append(f"{obj.wrap(18)}.{ops[0]} = {value.text};")
-        elif name == "put_array_el":
-            value, index, obj = frame.pop(), frame.pop(), frame.pop()
-            frame.statements.append(
-                f"{obj.wrap(18)}[{index.text}] = {value.text};")
-        elif name == "call" or re.fullmatch(r"call[0-3]", name):
-            argc = ops[0]
-            args = frame.pop_n(argc)
-            callee = frame.pop()
-            frame.stack.append(Expr(
-                f"{callee.wrap(18)}({', '.join(a.text for a in args)})", 18))
-        elif name == "call_method":
-            args = frame.pop_n(ops[0])
-            callee = frame.pop()
-            frame.pop()  # this
-            frame.stack.append(Expr(
-                f"{callee.wrap(18)}({', '.join(a.text for a in args)})", 18))
-        elif name == "dup":
-            frame.stack.append(frame.stack[-1] if frame.stack else Expr("/* dup */"))
-        elif name == "drop":
-            value = frame.pop()
-            frame.statements.append(f"{value.text};")
-        elif name == "return":
-            value = frame.pop()
-            if func.name != "<eval>":
-                frame.statements.append(f"return {value.text};")
-        elif name in ("return_undef", "return_async"):
-            if func.name != "<eval>":
-                frame.statements.append("return;")
-        elif name == "await":
-            operand = frame.pop()
-            frame.stack.append(Expr(f"await {operand.wrap(14)}", 14))
-        elif name == "throw":
-            frame.statements.append(f"throw {frame.pop().text};")
+                _function_expr(const, resolve_atom, indent), prec=3))
         else:
-            # unsupported in v0.2 (jumps land here): keep stack shape honest
-            frame.pop_n(ins.n_pop)
-            for _ in range(ins.n_push):
-                frame.stack.append(Expr(f"/* {name} */"))
-            frame.statements.append(f"/* unsupported: {name} */")
-        i += 1
-
-    return [pad + stmt for stmt in frame.statements]
+            frame.stack.append(literal(const))
+    elif name == "push_atom_value":
+        frame.stack.append(literal(ops[0]))
+    elif name in ("undefined", "null", "push_false", "push_true", "push_this"):
+        frame.stack.append(Expr({
+            "undefined": "undefined", "null": "null",
+            "push_false": "false", "push_true": "true",
+            "push_this": "this",
+        }[name]))
+    elif name in BINARY:
+        op, prec = BINARY[name]
+        right, left = frame.pop(), frame.pop()
+        # ** is right-associative and rejects unary left operand
+        left_min = prec + 1 if name == "pow" else prec
+        frame.stack.append(Expr(
+            f"{left.wrap(left_min)} {op} {right.wrap(prec + 1)}", prec))
+    elif name in UNARY:
+        operand = frame.pop()
+        frame.stack.append(Expr(f"{UNARY[name]}{operand.wrap(15)}", 15))
+    elif name in ("inc", "dec"):
+        operand = frame.pop()
+        frame.stack.append(Expr(
+            f"{operand.wrap(15)}{'++' if name == 'inc' else '--'}", 15))
+    elif name in ("post_inc", "post_dec"):
+        operand = frame.pop()
+        suffix = "++" if name == "post_inc" else "--"
+        # statement form: post_inc; put_X; set_loc <ret>  ->  X++;
+        if (
+            nxt is not None and nxt.name.startswith("put_")
+            and _put_target(frame, nxt) == operand.text
+        ):
+            frame.statements.append(f"{operand.text}{suffix};")
+            i += 2
+            if i < len(instructions) and (
+                instructions[i].name == "drop"
+                or (instructions[i].name.startswith(("set_loc", "put_loc"))
+                    and _put_target(frame, instructions[i]) == "<ret>")
+            ):
+                i += 1
+            return i
+        frame.stack.append(Expr(f"{operand.wrap(15)}{suffix}", 15))
+        frame.stack.append(operand)
+    elif name.startswith(("get_arg", "get_loc", "get_var_ref")):
+        kind = "arg" if "_arg" in name else "loc" if "_loc" in name else "var_ref"
+        if name == "get_loc0_loc1":
+            frame.stack.append(Expr(frame.loc_name(0)))
+            frame.stack.append(Expr(frame.loc_name(1)))
+        else:
+            idx = ops[0]
+            frame.stack.append(Expr(getattr(frame, f"{kind}_name")(idx)))
+    elif name in ("get_var", "get_var_undef"):
+        frame.stack.append(Expr(str(ops[0])))
+    elif name.startswith(("put_arg", "put_loc", "put_var_ref")) or name in (
+        "put_var", "put_var_init",
+    ):
+        value = frame.pop()
+        _emit_put(frame, ins, value)
+    elif name.startswith(("set_arg", "set_loc", "set_var_ref")) and name != "set_loc_uninitialized":
+        value = frame.pop()
+        target = _put_target(frame, ins)
+        if target == "<ret>":
+            frame.statements.append(f"{value.text};")
+        elif target is not None:
+            frame.stack.append(Expr(f"{target} = {value.text}", prec=3))
+        else:
+            frame.stack.append(value)
+    elif name == "set_loc_uninitialized":
+        pass
+    elif name == "check_define_var":
+        pass
+    elif name == "define_var":
+        kind = {0: "var", 64: "var", 128: "const", 130: "let"}.get(ops[1], "var")
+        frame.declared[str(ops[0])] = kind
+    elif name == "define_func":
+        value = frame.pop()
+        frame.statements.append(value.text.rstrip(";"))
+    elif name == "object":
+        frame.stack.append(Expr("{}", props=[]))
+    elif name == "define_field":
+        value, obj = frame.pop(), frame.pop()
+        if obj.props is not None:
+            key = str(ops[0])
+            key_text = key if IDENT.match(key) else json.dumps(key)
+            obj.props.append(f"{key_text}: {value.text}")
+            obj.text = "{" + ", ".join(obj.props) + "}"
+            frame.stack.append(obj)
+        else:
+            frame.stack.append(Expr(f"/* define_field {ops[0]} */"))
+    elif name == "array_from":
+        items = frame.pop_n(ops[0])
+        frame.stack.append(Expr(
+            "[" + ", ".join(e.text for e in items) + "]"))
+    elif name in ("get_field", "get_field2"):
+        obj = frame.pop()
+        member = Expr(f"{obj.wrap(18)}.{ops[0]}", 18)
+        if name == "get_field2":
+            frame.stack.append(obj)
+        frame.stack.append(member)
+    elif name == "get_array_el":
+        index, obj = frame.pop(), frame.pop()
+        frame.stack.append(Expr(f"{obj.wrap(18)}[{index.text}]", 18))
+    elif name == "get_length":
+        obj = frame.pop()
+        frame.stack.append(Expr(f"{obj.wrap(18)}.length", 18))
+    elif name == "put_field":
+        value, obj = frame.pop(), frame.pop()
+        frame.statements.append(f"{obj.wrap(18)}.{ops[0]} = {value.text};")
+    elif name == "put_array_el":
+        value, index, obj = frame.pop(), frame.pop(), frame.pop()
+        frame.statements.append(
+            f"{obj.wrap(18)}[{index.text}] = {value.text};")
+    elif name == "call" or re.fullmatch(r"call[0-3]", name):
+        argc = ops[0]
+        args = frame.pop_n(argc)
+        callee = frame.pop()
+        frame.stack.append(Expr(
+            f"{callee.wrap(18)}({', '.join(a.text for a in args)})", 18))
+    elif name == "call_method":
+        args = frame.pop_n(ops[0])
+        callee = frame.pop()
+        frame.pop()  # this
+        frame.stack.append(Expr(
+            f"{callee.wrap(18)}({', '.join(a.text for a in args)})", 18))
+    elif name == "dup":
+        frame.stack.append(frame.stack[-1] if frame.stack else Expr("/* dup */"))
+    elif name == "drop":
+        value = frame.pop()
+        frame.statements.append(f"{value.text};")
+    elif name == "return":
+        value = frame.pop()
+        if func.name != "<eval>":
+            frame.statements.append(f"return {value.text};")
+    elif name in ("return_undef", "return_async"):
+        if func.name != "<eval>":
+            frame.statements.append("return;")
+    elif name == "await":
+        operand = frame.pop()
+        frame.stack.append(Expr(f"await {operand.wrap(14)}", 14))
+    elif name == "throw":
+        frame.statements.append(f"throw {frame.pop().text};")
+    else:
+        # unsupported in v0.2 (jumps land here): keep stack shape honest
+        frame.pop_n(ins.n_pop)
+        for _ in range(ins.n_push):
+            frame.stack.append(Expr(f"/* {name} */"))
+        frame.statements.append(f"/* unsupported: {name} */")
+    return i + 1
 
 
 def _put_target(frame: _Frame, ins) -> str | None:

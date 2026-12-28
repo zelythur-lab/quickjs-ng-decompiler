@@ -54,7 +54,7 @@ repo 先 private，v1.0 才公開。注意：公開時整個 commit 歷史一起
 
 - v0.1：解析器 + 反組譯器。吃 bytecode 檔，印出函式清單和指令清單。（完成）
 - v0.2：直線程式還原。運算式、變數、函式呼叫、return 能變回 JS。（完成）
-- v0.3：控制流程還原（if / while / for）。
+- v0.3：控制流程還原（if / while / for）。（完成，含 do-while、break/continue、三元、&&/||）
 - v0.4：try/catch、closure、class 等進階語法。
 - v1.0：測試集 round-trip 全過、README 有範例和安裝方式。
   這時才公開，順便上 pip。
