@@ -1,0 +1,2 @@
+[console_scripts]
+qngdec = quickjs_ng_decompiler.cli:main

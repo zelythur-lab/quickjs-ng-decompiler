@@ -58,5 +58,4 @@ repo 先 private，v1.0 才公開。注意：公開時整個 commit 歷史一起
 - v0.4：進階語法（try/closure/class/async/generator）。（完成）
 - v0.5：模組 import/export、解構、spread、optional chaining、預設/rest 參數。（完成）
 - v0.6：round-trip 測試集（11 個樣本）+ 修 bug（for-of、getter/static、bigint、regexp）。（完成）
-- v1.0：測試集 round-trip 全過、README 有範例和安裝方式。
-  這時才公開，順便上 pip。
+- v1.0：測試集 round-trip 全過、README 有範例和安裝方式、MIT license。（收尾完成，待公開 repo 與上 pip）
