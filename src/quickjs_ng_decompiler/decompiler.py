@@ -37,7 +37,8 @@ IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 class Expr:
     text: str
     prec: int = 20
-    props: list | None = None  # object literal under construction
+    props: list | None = None  # object literal / class under construction
+    func: object = None  # Function object for function expressions
 
     def wrap(self, min_prec: int) -> str:
         return f"({self.text})" if self.prec < min_prec else self.text
@@ -154,6 +155,31 @@ def _process(frame, instructions, lo, hi, indent, loops):
                               indent, loops, statements, by_offset)
             continue
 
+        # class fields initializer call inside constructor: skip it
+        if ins.name.startswith("get_var_ref") and \
+                frame.var_ref_name(ins.operands[0]).startswith("<"):
+            j = i
+            while j < hi and instructions[j].name != "drop":
+                j += 1
+            i = j + 1
+            continue
+
+        if ins.name == "catch":
+            i = _process_try(frame, instructions, i, hi, indent, loops,
+                             statements, by_offset)
+            continue
+
+        # yield statement: expr; yield; if_false L; return_async; L: drop
+        if ins.name == "yield":
+            value = frame.pop()
+            statements.append(f"yield {value.text};")
+            i += 1
+            if i + 2 < hi and instructions[i].name.startswith("if_false") \
+                    and instructions[i + 1].name == "return_async" \
+                    and instructions[i + 2].name == "drop":
+                i += 3
+            continue
+
         # short-circuit: dup; if_false/if_true L; drop; rhs; L:
         if (
             ins.name == "dup" and i + 2 < hi
@@ -194,6 +220,89 @@ def _process(frame, instructions, lo, hi, indent, loops):
 
         i = _exec_one(frame, instructions, i, indent, statements)
     return statements
+
+
+
+def _process_try(frame, instructions, i, hi, indent, loops, statements,
+                 by_offset):
+    catch_idx = by_offset.get(instructions[i].operands[0], hi)
+    # find matching nip_catch (account for nested try)
+    depth = 0
+    nip_idx = None
+    for idx in range(i + 1, catch_idx):
+        if instructions[idx].name == "catch":
+            depth += 1
+        elif instructions[idx].name == "nip_catch":
+            if depth == 0:
+                nip_idx = idx
+                break
+            depth -= 1
+    if nip_idx is None:
+        statements.append("/* unsupported: catch */")
+        return i + 1
+    base = len(frame.stack)
+    try_stmts = _process(frame, instructions, i + 1, nip_idx, indent, loops)
+    if len(frame.stack) > base:
+        try_stmts.append(f"return {frame.pop().text};")
+    # finally subroutine?
+    finally_target = None
+    after_nip = nip_idx + 1
+    if after_nip < hi and instructions[after_nip].name == "gosub":
+        finally_target = instructions[after_nip].operands[0]
+    # catch clause
+    j = catch_idx
+    catch_var = None
+    if j < hi and instructions[j].name.startswith("put_loc"):
+        catch_var = frame.loc_name(instructions[j].operands[0])
+        j += 1
+    elif j < hi and instructions[j].name == "drop":
+        j += 1
+    # optional rethrow guard: catch L; ... nip_catch; gosub; return; L: gosub; throw
+    end_idx = hi
+    if j < hi and instructions[j].name == "catch":
+        guard_target = by_offset.get(instructions[j].operands[0], hi)
+        catch_body = _process(frame, instructions, j + 1, guard_target,
+                              indent, loops)
+        # strip trailing nip_catch/gosub/return artefacts
+        catch_body = [s for s in catch_body
+                      if "unsupported: nip_catch" not in s
+                      and "unsupported: gosub" not in s]
+        if len(frame.stack) > base:
+            catch_body.append(f"return {frame.pop().text};")
+        # finally body lives at the gosub target inside the guard
+        for idx in range(guard_target, hi):
+            if instructions[idx].name == "gosub":
+                finally_target = instructions[idx].operands[0]
+                break
+        end_idx = guard_target
+        if finally_target is None and guard_target < hi \
+                and instructions[guard_target].name == "throw":
+            end_idx = guard_target + 1
+    else:
+        # no finally: catch body runs to end of region or a goto target
+        catch_body = _process(frame, instructions, j, hi, indent, loops)
+        end_idx = hi
+    finally_stmts = []
+    if finally_target is not None:
+        fin_idx = by_offset.get(finally_target, hi)
+        ret_idx = fin_idx
+        while ret_idx < hi and instructions[ret_idx].name != "ret":
+            ret_idx += 1
+        finally_stmts = _process(frame, instructions, fin_idx, ret_idx,
+                                 indent, loops)
+        end_idx = ret_idx + 1
+    statements.append("try {")
+    statements.extend("  " + s for s in try_stmts)
+    if catch_var:
+        statements.append(f"}} catch ({catch_var}) {{")
+    else:
+        statements.append("} catch {")
+    statements.extend("  " + s for s in catch_body)
+    if finally_stmts:
+        statements.append("} finally {")
+        statements.extend("  " + s for s in finally_stmts)
+    statements.append("}")
+    return end_idx
 
 
 def _process_conditional(frame, instructions, i, hi, indent, loops,
@@ -428,7 +537,8 @@ def _exec_one(frame, instructions, i, indent, statements):
         const = func.cpool[ops[0]] if ops[0] < len(func.cpool) else None
         if isinstance(const, Function):
             frame.stack.append(Expr(
-                _function_expr(const, resolve_atom, indent), prec=3))
+                _function_expr(const, resolve_atom, indent), prec=3,
+                func=const))
         else:
             frame.stack.append(literal(const))
     elif name == "push_atom_value":
@@ -492,6 +602,8 @@ def _exec_one(frame, instructions, i, indent, statements):
         target = _put_target(frame, ins)
         if target == "<ret>":
             frame.statements.append(f"{value.text};")
+        elif value.text.startswith("class "):
+            frame.stack.append(value)
         elif target is not None:
             frame.stack.append(Expr(f"{target} = {value.text}", prec=3))
         else:
@@ -557,12 +669,13 @@ def _exec_one(frame, instructions, i, indent, statements):
         frame.stack.append(frame.stack[-1] if frame.stack else Expr("/* dup */"))
     elif name == "drop":
         value = frame.pop()
-        frame.statements.append(f"{value.text};")
-    elif name == "return":
+        if value.text != "/* prototype */":
+            frame.statements.append(f"{value.text};")
+    elif name in ("return", "return_async"):
         value = frame.pop()
-        if func.name != "<eval>":
+        if func.name != "<eval>" and value.text != "undefined":
             frame.statements.append(f"return {value.text};")
-    elif name in ("return_undef", "return_async"):
+    elif name == "return_undef":
         if func.name != "<eval>":
             frame.statements.append("return;")
     elif name == "await":
@@ -570,13 +683,83 @@ def _exec_one(frame, instructions, i, indent, statements):
         frame.stack.append(Expr(f"await {operand.wrap(14)}", 14))
     elif name == "throw":
         frame.statements.append(f"throw {frame.pop().text};")
+    elif name == "call_constructor":
+        args = frame.pop_n(ops[0])
+        frame.pop()  # duplicated constructor
+        ctor = frame.pop()
+        frame.stack.append(Expr(
+            f"new {ctor.wrap(18)}({', '.join(a.text for a in args)})", 18))
+    elif name in ("close_loc", "check_ctor", "initial_yield",
+                  "nip_catch", "gosub", "ret"):
+        pass
+    elif name == "init_ctor":
+        frame.stack.append(Expr("this"))
+    elif name == "swap":
+        if len(frame.stack) >= 2:
+            frame.stack[-1], frame.stack[-2] = frame.stack[-2], frame.stack[-1]
+    elif name == "define_class":
+        ctor = frame.pop()
+        superclass = frame.pop()
+        members = []
+        if ctor.func is not None:
+            body = _function_source(ctor.func, resolve_atom, indent + 1)
+            body = [b.strip() for b in body
+                    if b.strip() not in ("return this;", "return;")]
+            if body:
+                args = ", ".join(
+                    str(ctor.func.vardefs[k].name)
+                    for k in range(ctor.func.arg_count))
+                members.append(
+                    f"constructor({args}) {{\n"
+                    + "\n".join("  " + b for b in body) + "\n}")
+        extends = "" if superclass.text == "undefined" \
+            else f" extends {superclass.text}"
+        cls = Expr(f"class {ops[0]}{extends} {{}}", props=members)
+        cls.props.append(("__extends__", extends, str(ops[0])))
+        frame.stack.append(cls)
+        frame.stack.append(Expr("/* prototype */", props=cls.props))
+    elif name == "define_method":
+        method = frame.pop()
+        proto = frame.pop()
+        text = method.text
+        for prefix in ("async function*", "async function", "function*",
+                       "function"):
+            if text.startswith(prefix):
+                rest = text[len(prefix):].lstrip()
+                if rest.startswith("("):
+                    kind = {"async function": "async ",
+                            "function*": "*",
+                            "async function*": "async *"}.get(prefix, "")
+                    text = f"{kind}{ops[0]}{rest}"
+                break
+        if proto.props is not None:
+            proto.props.insert(len(proto.props) - 1, text)
+            _refresh_class_text(frame, proto)
+        frame.stack.append(proto)
     else:
-        # unsupported in v0.2 (jumps land here): keep stack shape honest
+        # unsupported: keep stack shape honest
         frame.pop_n(ins.n_pop)
         for _ in range(ins.n_push):
             frame.stack.append(Expr(f"/* {name} */"))
         frame.statements.append(f"/* unsupported: {name} */")
     return i + 1
+
+
+def _refresh_class_text(frame, proto):
+    # the class Expr sits below the prototype marker on the stack
+    for expr in frame.stack:
+        if expr.props is proto.props and expr.text.startswith("class "):
+            members = [m for m in proto.props if isinstance(m, str)]
+            meta = [m for m in proto.props if isinstance(m, tuple)][0]
+            _, extends, class_name = meta
+            if members:
+                expr.text = (
+                    f"class {class_name}{extends} {{\n"
+                    + "\n".join("  " + m.replace("\n", "\n  ")
+                                for m in members)
+                    + "\n}"
+                )
+            break
 
 
 def _put_target(frame: _Frame, ins) -> str | None:
@@ -600,6 +783,11 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         return
     if target == "<ret>":
         frame.statements.append(f"{value.text};")
+        return
+    if target == "this" or target.startswith("<"):
+        return
+    if value.text.startswith("class ") and name == "put_var_init":
+        frame.statements.append(value.text)
         return
     if name == "put_var_init":
         kind = frame.declared.get(target, "let")

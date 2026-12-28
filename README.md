@@ -4,7 +4,8 @@ A decompiler for [QuickJS-NG](https://github.com/quickjs-ng/quickjs) bytecode,
 built by [zelythur-lab](https://github.com/zelythur-lab).
 
 > Status: work in progress. The parser, disassembler (v0.1) and straight-line (v0.2) and control-flow
-> (v0.3: if/else, while/for/do-while, break/continue, ternary, &&/||)
+> (v0.3) and advanced syntax (v0.4: try/catch/finally, closures,
+> classes, async/await, generators)
 > recovery work on QuickJS-NG 0.19 bytecode (BC_VERSION 30).
 
 ## Usage
