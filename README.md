@@ -5,7 +5,9 @@ built by [zelythur-lab](https://github.com/zelythur-lab).
 
 > Status: work in progress. The parser, disassembler (v0.1) and straight-line (v0.2) and control-flow
 > (v0.3) and advanced syntax (v0.4: try/catch/finally, closures,
-> classes, async/await, generators)
+> classes, async/await, generators) and modules/edge syntax
+> (v0.5: import/export, destructuring, spread, optional chaining,
+> default/rest parameters)
 > recovery work on QuickJS-NG 0.19 bytecode (BC_VERSION 30).
 
 ## Usage

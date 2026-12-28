@@ -85,6 +85,8 @@ class _Frame:
     statements: list = field(default_factory=list)
     declared: dict = field(default_factory=dict)  # global name -> var/let/const
     local_declared: set = field(default_factory=set)
+    skip_drops: int = 0
+    skip_indices: set = field(default_factory=set)
 
     def pop(self) -> Expr:
         return self.stack.pop() if self.stack else Expr("/* stack underflow */")
@@ -148,7 +150,55 @@ def _process(frame, instructions, lo, hi, indent, loops):
 
     i = lo
     while i < hi:
+        if i in frame.skip_indices:
+            i += 1
+            continue
         ins = instructions[i]
+
+        # module function hoisting guard: push_this; if_false L; ...
+        if ins.name == "push_this" and i + 1 < hi \
+                and instructions[i + 1].name.startswith("if_false"):
+            i += 2
+            continue
+
+        # optional chaining: dup; is_undefined_or_null; if_false L1;
+        # drop; undefined; goto L2; L1: <member access>; L2:
+        if (
+            ins.name == "dup" and i + 5 < hi
+            and instructions[i + 1].name == "is_undefined_or_null"
+            and instructions[i + 2].name.startswith("if_false")
+            and instructions[i + 3].name == "drop"
+            and instructions[i + 4].name == "undefined"
+            and instructions[i + 5].name.startswith("goto")
+        ):
+            member_idx = by_offset.get(instructions[i + 2].operands[0], hi)
+            end_idx = by_offset.get(instructions[i + 5].operands[0], hi)
+            obj = frame.stack[-1] if frame.stack else Expr("/* ? */")
+            _process(frame, instructions, member_idx, end_idx, indent, loops)
+            result = frame.pop()
+            text = result.text
+            if text.startswith(obj.text + "."):
+                text = obj.text + "?." + text[len(obj.text) + 1:]
+            elif text.startswith(obj.text + "["):
+                text = obj.text + "?." + text[len(obj.text):]
+            else:
+                text = f"{obj.text}?.({text})"
+            frame.stack.append(Expr(text, 18))
+            i = end_idx
+            continue
+
+        # destructuring: undefined; dup; is_undefined; if_true Ldef; ...
+        if (
+            ins.name == "undefined" and i + 3 < hi
+            and instructions[i + 1].name == "dup"
+            and instructions[i + 2].name == "is_undefined"
+            and instructions[i + 3].name.startswith("if_true")
+        ):
+            nxt_i = _process_destructure(frame, instructions, i, hi, indent,
+                                         loops, statements, by_offset)
+            if nxt_i is not None:
+                i = nxt_i
+                continue
 
         if i in loop_heads:
             i = _process_loop(frame, instructions, i, loop_heads[i], hi,
@@ -221,6 +271,45 @@ def _process(frame, instructions, lo, hi, indent, loops):
         i = _exec_one(frame, instructions, i, indent, statements)
     return statements
 
+
+
+
+def _process_destructure(frame, instructions, i, hi, indent, loops,
+                         statements, by_offset):
+    default_idx = by_offset.get(instructions[i + 3].operands[0], hi)
+    body_lo = i + 4
+    if body_lo >= hi:
+        return None
+    names = []
+    is_array = instructions[body_lo].name == "for_of_start"
+    j = body_lo + 1
+    end_idx = None
+    while j < hi:
+        ins = instructions[j]
+        if ins.name.startswith("goto"):
+            end_idx = by_offset.get(ins.operands[0], hi)
+            break
+        if ins.name.startswith("put_"):
+            names.append(_put_target(frame, ins))
+        j += 1
+    if end_idx is None or not names:
+        return None
+    # source expression lives in the default branch: drop; <src>; goto body
+    src_lo = default_idx + 1  # skip drop
+    src_hi = src_lo
+    while src_hi < hi and not instructions[src_hi].name.startswith("goto"):
+        src_hi += 1
+    _process(frame, instructions, src_lo, src_hi, indent, loops)
+    src = frame.pop()
+    kind = frame.declared.get(names[0], "const")
+    if is_array:
+        pattern = "[" + ", ".join(names) + "]"
+    else:
+        pattern = "{" + ", ".join(names) + "}"
+    statements.append(f"{kind} {pattern} = {src.text};")
+    for n in names:
+        frame.local_declared.add(n)
+    return end_idx
 
 
 def _process_try(frame, instructions, i, hi, indent, loops, statements,
@@ -496,8 +585,46 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
     return end_idx
 
 
-def _function_source(func: Function, resolve_atom, indent: int) -> list[str]:
+
+def _param_info(func, resolve_atom):
+    """Detect default/rest parameters from the prologue bytecode."""
+    instructions = disassemble(func, resolve_atom)
+    defaults = {}
+    rest_idx = None
+    skip = set()
+    for idx, ins in enumerate(instructions):
+        if ins.name == "rest":
+            rest_idx = ins.operands[0]
+            # rest; set_loc; put_arg sequence
+            skip.update({idx, idx + 1, idx + 2})
+        if ins.name.startswith("get_arg") and idx + 2 < len(instructions) \
+                and instructions[idx + 1].name == "dup" \
+                and instructions[idx + 2].name == "is_undefined":
+            # get_argN; dup; is_undefined; if_false L; drop; <default>;
+            # set_argN; L: put_loc who
+            arg_idx = ins.operands[0]
+            frame = _Frame(func, resolve_atom)
+            j = idx + 5  # skip drop
+            stmts = []
+            while j < len(instructions) and not instructions[j].name.startswith("set_arg"):
+                j = _exec_one(frame, instructions, j, 0, stmts)
+            if frame.stack:
+                defaults[arg_idx] = frame.stack[-1].text
+            skip.update(range(idx, j + 2))  # through set_arg and put_loc
+    return defaults, rest_idx, skip
+
+
+def _mark_param_prologue(frame, func, resolve_atom):
+    _, _, skip = _param_info(func, resolve_atom)
+    frame.skip_indices = skip
+
+
+def _function_source(func: Function, resolve_atom, indent: int,
+                     exports=None) -> list[str]:
     frame = _Frame(func, resolve_atom)
+    for name in exports or []:
+        frame.declared[name] = "const"
+    _mark_param_prologue(frame, func, resolve_atom)
     instructions = disassemble(func, resolve_atom)
     statements = _process(frame, instructions, 0, len(instructions),
                           indent, [])
@@ -561,6 +688,9 @@ def _exec_one(frame, instructions, i, indent, statements):
         frame.stack.append(Expr(f"{UNARY[name]}{operand.wrap(15)}", 15))
     elif name in ("inc", "dec"):
         operand = frame.pop()
+        if operand.text == "/* index */":
+            frame.stack.append(operand)
+            return i + 1
         frame.stack.append(Expr(
             f"{operand.wrap(15)}{'++' if name == 'inc' else '--'}", 15))
     elif name in ("post_inc", "post_dec"):
@@ -633,7 +763,8 @@ def _exec_one(frame, instructions, i, indent, statements):
     elif name == "array_from":
         items = frame.pop_n(ops[0])
         frame.stack.append(Expr(
-            "[" + ", ".join(e.text for e in items) + "]"))
+            "[" + ", ".join(e.text for e in items) + "]",
+            props=[e.text for e in items]))
     elif name in ("get_field", "get_field2"):
         obj = frame.pop()
         member = Expr(f"{obj.wrap(18)}.{ops[0]}", 18)
@@ -668,8 +799,11 @@ def _exec_one(frame, instructions, i, indent, statements):
     elif name == "dup":
         frame.stack.append(frame.stack[-1] if frame.stack else Expr("/* dup */"))
     elif name == "drop":
+        if frame.skip_drops > 0:
+            frame.skip_drops -= 1
+            return i + 1
         value = frame.pop()
-        if value.text != "/* prototype */":
+        if value.text not in ("/* prototype */", "/* index */"):
             frame.statements.append(f"{value.text};")
     elif name in ("return", "return_async"):
         value = frame.pop()
@@ -689,6 +823,54 @@ def _exec_one(frame, instructions, i, indent, statements):
         ctor = frame.pop()
         frame.stack.append(Expr(
             f"new {ctor.wrap(18)}({', '.join(a.text for a in args)})", 18))
+    elif name in ("to_propkey", "to_object"):
+        pass  # identity for source recovery
+    elif name == "is_undefined":
+        operand = frame.pop()
+        frame.stack.append(Expr(f"{operand.wrap(10)} === undefined", 9))
+    elif name == "is_undefined_or_null":
+        operand = frame.pop()
+        frame.stack.append(Expr(f"{operand.wrap(10)} == null", 9))
+    elif name == "copy_data_properties":
+        frame.pop()  # exclude list
+        src = frame.pop()
+        obj = frame.stack[-1] if frame.stack else Expr("{}")
+        if obj.props is not None:
+            obj.props.append(f"...{src.text}")
+            obj.text = "{" + ", ".join(
+                m for m in obj.props if isinstance(m, str)) + "}"
+        frame.skip_drops += 2
+    elif name == "append":
+        src = frame.pop()
+        index = frame.pop()
+        arr = frame.pop()
+        if arr.props is not None:
+            arr.props.append(f"...{src.text}")
+            arr.text = "[" + ", ".join(arr.props) + "]"
+        frame.stack.append(arr)
+        frame.stack.append(Expr("/* index */"))
+    elif name == "define_array_el":
+        value = frame.pop()
+        index = frame.pop()
+        arr = frame.pop()
+        if arr.props is not None:
+            arr.props.append(value.text)
+            arr.text = "[" + ", ".join(arr.props) + "]"
+        frame.stack.append(arr)
+        frame.stack.append(Expr("/* index */"))
+    elif name == "perm3":
+        pass
+    elif name == "apply":
+        args = frame.pop()
+        callee = frame.pop()
+        frame.pop()  # this
+        if args.props is not None and len(args.props) == 1 \
+                and args.props[0].startswith("..."):
+            frame.stack.append(Expr(
+                f"{callee.wrap(18)}({args.props[0]})", 18))
+        else:
+            frame.stack.append(Expr(
+                f"{callee.wrap(18)}(...{args.text})", 18))
     elif name in ("close_loc", "check_ctor", "initial_yield",
                   "nip_catch", "gosub", "ret"):
         pass
@@ -786,6 +968,15 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         return
     if target == "this" or target.startswith("<"):
         return
+    if value.text.startswith("function ") and name.startswith("put_var_ref"):
+        frame.statements.append(value.text)
+        return
+    if name.startswith("put_var_ref") and target in frame.declared \
+            and target not in frame.local_declared:
+        frame.local_declared.add(target)
+        frame.statements.append(
+            f"{frame.declared[target]} {target} = {value.text};")
+        return
     if value.text.startswith("class ") and name == "put_var_init":
         frame.statements.append(value.text)
         return
@@ -810,9 +1001,14 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
 
 
 def _function_expr(func: Function, resolve_atom, indent: int) -> str:
+    defaults, rest_idx, _ = _param_info(func, resolve_atom)
     args = []
     for idx in range(func.arg_count):
         name = str(func.vardefs[idx].name) if idx < len(func.vardefs) else f"arg{idx}"
+        if idx == rest_idx:
+            name = "..." + name
+        elif idx in defaults:
+            name = f"{name} = {defaults[idx]}"
         args.append(name)
     kind = func.func_kind
     prefix = {"async": "async function", "generator": "function*",
@@ -836,7 +1032,9 @@ def decompile(root, resolve_atom) -> str:
             lines.append(
                 f"import {{ {import_name} }} from {json.dumps(str(root.requested[req_idx]))};"
             )
-        lines.extend(_function_source(root.func, resolve_atom, 0))
+        exported_names = [str(e[-1]) for e in root.exports]
+        lines.extend(_function_source(root.func, resolve_atom, 0,
+                                      exports=exported_names))
         exported = [str(e[-1]) for e in root.exports]
         if exported:
             lines.append(f"export {{ {', '.join(exported)} }};")
