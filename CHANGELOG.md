@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0
+
+- Arrow function recovery (via the has_prototype flag; fixes `this`
+  binding compared to emitting a plain function).
+- Template literal recovery (via `to_propkey` markers).
+- `switch` recovery, including grouped cases and default.
+- Corpus grows to 12 samples.
+
 ## 1.0.0
 
 First public release.

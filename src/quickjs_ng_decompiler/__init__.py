@@ -2,5 +2,5 @@
 
 from .parser import BytecodeFile, Function, Module, ParseError, parse
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __all__ = ["BytecodeFile", "Function", "Module", "ParseError", "parse"]

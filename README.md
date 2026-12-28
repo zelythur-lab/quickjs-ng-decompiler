@@ -43,9 +43,7 @@ function risky(n) {
 ```
 
 comes back from `qngdec -d` essentially unchanged. Recovered code aims for
-**identical behaviour**, not identical text: comments are gone, `x += 2`
-comes back as `x = x + 2`, `switch` comes back as an if-chain, and template
-literals come back as string concatenation.
+**identical behaviour**, not identical text: comments are gone, `x += 2` comes back as `x = x + 2`.
 
 ## What it recovers
 
@@ -56,7 +54,7 @@ literals come back as string concatenation.
   methods, getters/setters, `static`), `async`/`await`, generators, `new`
 - Modules (`import`/`export`), destructuring, spread (object/array/call),
   optional chaining, default/rest parameters
-- Regexp and BigInt literals
+- Arrow functions, template literals, `switch`, regexp and BigInt literals
 
 Verified by a round-trip corpus: every sample in `tests/samples/` is
 compiled, decompiled, recompiled and decompiled again, and the two

@@ -39,6 +39,7 @@ class Expr:
     prec: int = 20
     props: list | None = None  # object literal / class under construction
     func: object = None  # Function object for function expressions
+    template: bool = False  # came from to_propkey (template literal part)
 
     def wrap(self, min_prec: int) -> str:
         return f"({self.text})" if self.prec < min_prec else self.text
@@ -116,6 +117,22 @@ class _Frame:
         if idx < len(self.func.closure_vars):
             return str(self.func.closure_vars[idx].name)
         return f"var_ref{idx}"
+
+
+
+def _template_join(left: Expr, right: Expr) -> Expr:
+    def segment(expr: Expr) -> str:
+        if expr.text.startswith("`"):
+            return expr.text[1:-1]
+        if expr.text.startswith('"'):
+            try:
+                raw = json.loads(expr.text)
+                return raw.replace("\\", "\\\\").replace("`", "\\`") \
+                    .replace("${", "\\${")
+            except Exception:
+                pass
+        return "${" + expr.text + "}"
+    return Expr("`" + segment(left) + segment(right) + "`", template=True)
 
 
 def _negate(cond: Expr) -> str:
@@ -236,6 +253,21 @@ def _process(frame, instructions, lo, hi, indent, loops):
                               indent, loops, statements, by_offset)
             continue
 
+        # switch: dup; case; strict_eq; if_false/if_true ...
+        if ins.name == "dup":
+            eq = None
+            for k in range(i + 1, min(i + 5, hi)):
+                if instructions[k].name == "strict_eq":
+                    eq = k
+                    break
+            if eq is not None and eq + 1 < hi and instructions[eq + 1].name.startswith(
+                    ("if_false", "if_true")):
+                nxt_i = _process_switch(frame, instructions, i, hi, indent,
+                                        loops, statements, by_offset)
+                if nxt_i is not None:
+                    i = nxt_i
+                    continue
+
         # class fields initializer call inside constructor: skip it
         if ins.name.startswith("get_var_ref") and \
                 frame.var_ref_name(ins.operands[0]).startswith("<"):
@@ -303,6 +335,81 @@ def _process(frame, instructions, lo, hi, indent, loops):
     return statements
 
 
+
+
+def _process_switch(frame, instructions, i, hi, indent, loops,
+                    statements, by_offset):
+    """dup; case; strict_eq; if_false/if_true ...; body; goto end; ..."""
+    subject = frame.stack[-1] if frame.stack else Expr("/* switch */")
+    cases = []  # (values list or None for default, body statements)
+    end_idx = None
+    p = i
+    while p < hi:
+        ins = instructions[p]
+        if ins.name == "dup":
+            values = []
+            body_lo = None
+            q = p
+            while q < hi and instructions[q].name == "dup":
+                # case expression between dup and strict_eq
+                eq_idx = q + 1
+                while eq_idx < hi and instructions[eq_idx].name != "strict_eq":
+                    eq_idx += 1
+                if eq_idx + 1 >= hi:
+                    return None
+                _process(frame, instructions, q + 1, eq_idx, indent, loops)
+                values.append(frame.pop().text)
+                jump = instructions[eq_idx + 1]
+                if jump.name.startswith("if_true"):
+                    body_lo = by_offset.get(jump.operands[0], hi)
+                    q = eq_idx + 2
+                    continue
+                if jump.name.startswith("if_false"):
+                    body_lo = eq_idx + 2
+                    next_p = by_offset.get(jump.operands[0], hi)
+                    break
+                return None
+            else:
+                return None
+            # body runs to next_p, minus a trailing goto to the switch end
+            body_hi = next_p
+            if body_hi > body_lo and instructions[body_hi - 1].name.startswith("goto"):
+                end_idx = by_offset.get(instructions[body_hi - 1].operands[0], hi)
+                body_hi -= 1
+            body = _process(frame, instructions, body_lo, body_hi, indent,
+                            loops + [{"head": -1, "end": -2, "continue": -1}])
+            cases.append((values, body))
+            p = next_p
+            if end_idx is not None and p >= end_idx:
+                break
+            continue
+        # default body (or trailing code) until switch end
+        body_hi = end_idx if end_idx is not None else hi
+        if p < body_hi:
+            body = _process(frame, instructions, p, body_hi, indent,
+                            loops + [{"head": -1, "end": -2, "continue": -1}])
+            if body:
+                cases.append((None, body))
+        p = body_hi
+        break
+    if not cases:
+        return None
+    frame.pop()  # subject
+    statements.append(f"switch ({subject.text}) {{")
+    for values, body in cases:
+        if values is None:
+            statements.append("  default:")
+        else:
+            for value in values:
+                statements.append(f"  case {value}:")
+        statements.extend("    " + b for b in body)
+        if body and not body[-1].strip().startswith(("return", "throw")):
+            statements.append("    break;")
+    statements.append("}")
+    if end_idx is not None and end_idx < hi \
+            and instructions[end_idx].name == "drop":
+        return end_idx + 1
+    return end_idx if end_idx is not None else hi
 
 
 def _process_destructure(frame, instructions, i, hi, indent, loops,
@@ -722,6 +829,10 @@ def _exec_one(frame, instructions, i, indent, statements):
     elif name in BINARY:
         op, prec = BINARY[name]
         right, left = frame.pop(), frame.pop()
+        if name == "add" and (left.template or right.template
+                              or left.text.startswith("`")):
+            frame.stack.append(_template_join(left, right))
+            return i + 1
         # ** is right-associative and rejects unary left operand
         left_min = prec + 1 if name == "pow" else prec
         frame.stack.append(Expr(
@@ -866,7 +977,10 @@ def _exec_one(frame, instructions, i, indent, statements):
         ctor = frame.pop()
         frame.stack.append(Expr(
             f"new {ctor.wrap(18)}({', '.join(a.text for a in args)})", 18))
-    elif name in ("to_propkey", "to_object", "set_name"):
+    elif name == "to_propkey":
+        if frame.stack:
+            frame.stack[-1].template = True
+    elif name in ("to_object", "set_name"):
         pass  # identity for source recovery
     elif name == "is_undefined":
         operand = frame.pop()
@@ -947,6 +1061,15 @@ def _exec_one(frame, instructions, i, indent, statements):
         method = frame.pop()
         proto = frame.pop()
         text = method.text
+        if " => " in text:
+            params, _, rest = text.partition(" => ")
+            async_prefix = ""
+            if params.startswith("async "):
+                async_prefix, params = "async ", params[6:]
+            if rest.startswith("{"):
+                text = f"{async_prefix}{ops[0]}{params} {rest}"
+            else:
+                text = f"{async_prefix}{ops[0]}{params} {{ return {rest}; }}"
         for prefix in ("async function*", "async function", "function*",
                        "function"):
             if text.startswith(prefix):
@@ -1066,11 +1189,30 @@ def _function_expr(func: Function, resolve_atom, indent: int) -> str:
             name = f"{name} = {defaults[idx]}"
         args.append(name)
     kind = func.func_kind
+    body = _function_source(func, resolve_atom, indent + 1)
+    pad = "  " * indent
+    # arrow functions have no prototype; named declarations do
+    is_arrow = (
+        func.name is None and not (func.flags & 1)
+        and kind in ("normal", "async")
+    )
+    if is_arrow:
+        prefix = "async " if kind == "async" else ""
+        params = f"({', '.join(args)})"
+        stripped = [b.strip() for b in body]
+        if len(stripped) == 1 and stripped[0].startswith("return ") \
+                and stripped[0].endswith(";"):
+            return f"{prefix}{params} => {stripped[0][7:-1]}"
+        if not body:
+            return f"{prefix}{params} => {{}}"
+        return (
+            f"{prefix}{params} => {{\n"
+            + "\n".join(body)
+            + f"\n{pad}}}"
+        )
     prefix = {"async": "async function", "generator": "function*",
               "async_generator": "async function*"}.get(kind, "function")
     name = "" if func.name in (None, "<eval>") else f" {func.name}"
-    body = _function_source(func, resolve_atom, indent + 1)
-    pad = "  " * indent
     if not body:
         return f"{prefix}{name}({', '.join(args)}) {{}}"
     return (
