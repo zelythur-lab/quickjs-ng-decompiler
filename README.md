@@ -11,8 +11,10 @@ QuickJS-NG, so NG bytecode had no dedicated decompiler. This fills that gap.
 ## Install
 
 ```sh
-pip install quickjs-ng-decompiler
+pip install git+https://github.com/zelythur-lab/quickjs-ng-decompiler
 ```
+
+Requires Python 3.10+. No runtime dependencies.
 
 ## Usage
 
@@ -22,7 +24,9 @@ qngdec app.qbc                    # disassemble: functions, constants, instructi
 qngdec -d app.qbc                 # decompile: print recovered JavaScript
 ```
 
-Example — this program, compiled and stripped with `qjsc -b -s -s`:
+### Example
+
+This program, compiled and stripped with `qjsc -b -s -s`:
 
 ```js
 class Dog extends Animal {
@@ -40,32 +44,42 @@ function risky(n) {
     print("done");
   }
 }
+const inc = (x) => x + 1;
+const msg = `hello ${name}, age ${age}`;
 ```
 
 comes back from `qngdec -d` essentially unchanged. Recovered code aims for
-**identical behaviour**, not identical text: comments are gone, `x += 2` comes back as `x = x + 2`.
+**identical behaviour**, not identical text: comments are gone, and
+`x += 2` comes back as `x = x + 2`.
 
 ## What it recovers
 
 - Expressions, variables (`var`/`let`/`const`), objects, arrays, calls
 - `if`/`else`, `while`, `for`, `for...of`, `for...in`, `do...while`,
-  `break`/`continue`, ternary, `&&`/`||`
+  `break`/`continue`, ternary, `&&`/`||`, `switch` (grouped cases, default)
 - `try`/`catch`/`finally`, closures, classes (`extends`, constructor,
   methods, getters/setters, `static`), `async`/`await`, generators, `new`
+- Arrow functions (correct `this` binding), template literals
 - Modules (`import`/`export`), destructuring, spread (object/array/call),
   optional chaining, default/rest parameters
-- Arrow functions, template literals, `switch`, regexp and BigInt literals
-
-Verified by a round-trip corpus: every sample in `tests/samples/` is
-compiled, decompiled, recompiled and decompiled again, and the two
-decompiled outputs must match with no unsupported-instruction placeholders.
-Run it yourself with `QJSC=/path/to/qjsc python3 tools/roundtrip.py`.
+- Regexp and BigInt literals
 
 ## Compatibility
 
 Targets QuickJS-NG **0.19** bytecode (`BC_VERSION` 30), as produced by
 `qjsc -b`. The parser verifies the file checksum and reports the bytecode
 version it found.
+
+## Verification
+
+Every sample in `tests/samples/` is compiled, decompiled, recompiled and
+decompiled again; the two decompiled outputs must match with no
+unsupported-instruction placeholders. Run it yourself:
+
+```sh
+QJSC=/path/to/qjsc python3 tools/roundtrip.py
+PYTHONPATH=src python3 -m unittest discover -s tests
+```
 
 ## How it works
 
@@ -76,11 +90,24 @@ version it found.
    symbolic expressions instead of values.
 4. **Rebuild control flow and syntax** by recognizing jump shapes and
    compiler idioms (optional chaining, destructuring, class assembly,
-   `finally` subroutines, ...).
+   `finally` subroutines, template literals, switch, ...).
+
+## Documentation
 
 The project doubles as a learning project: each stage is documented in
-plain language (Traditional Chinese) in [docs/](docs/), starting with
-[docs/concepts-01.zh-TW.md](docs/concepts-01.zh-TW.md).
+plain language (Traditional Chinese) in [docs/](docs/):
+
+- [docs/USAGE.zh-TW.md](docs/USAGE.zh-TW.md) — 使用說明
+- [docs/concepts-01.zh-TW.md](docs/concepts-01.zh-TW.md) — bytecode 與 stack machine
+- [docs/concepts-02.zh-TW.md](docs/concepts-02.zh-TW.md) — 檔案格式、LEB128、atom、tag
+- [docs/concepts-03.zh-TW.md](docs/concepts-03.zh-TW.md) — stack 上放運算式
+- [docs/concepts-04.zh-TW.md](docs/concepts-04.zh-TW.md) — 跳躍形狀反推 if／迴圈
+- [docs/concepts-05.zh-TW.md](docs/concepts-05.zh-TW.md) — closure、class、try
+- [docs/concepts-06.zh-TW.md](docs/concepts-06.zh-TW.md) — 語法糖拆解
+- [docs/concepts-07.zh-TW.md](docs/concepts-07.zh-TW.md) — round-trip 證明行為相同
+- [docs/concepts-08.zh-TW.md](docs/concepts-08.zh-TW.md) — arrow、template、switch
+
+See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## License
 
