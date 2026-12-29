@@ -1001,7 +1001,7 @@ def _exec_one(frame, instructions, i, indent, statements):
             return i + 3
     if name == "dup" and nxt is not None and nxt.name.startswith("put_"):
         target = _put_target(frame, nxt)
-        if target is not None and not target.startswith("<"):
+        if target is not None and target != "this" and not target.startswith("<"):
             value = frame.pop()
             if value.func is not None:
                 frame.emitted_funcs.add(
@@ -1071,6 +1071,9 @@ def _exec_one(frame, instructions, i, indent, statements):
         if (
             nxt is not None and nxt.name.startswith("put_")
             and _put_target(frame, nxt) == operand.text
+            and i + 2 < len(instructions)
+            and (instructions[i + 2].name == "drop"
+                 or _put_target(frame, instructions[i + 2]) == "<ret>")
         ):
             frame.statements.append(f"{operand.text}{suffix};")
             i += 2
@@ -1276,10 +1279,12 @@ def _exec_one(frame, instructions, i, indent, statements):
         method = frame.pop(); key = frame.pop(); obj = frame.pop()
         if obj.props is not None:
             params, _, rest = method.text.partition(" => ")
-            if rest.startswith("{"):
-                obj.props.insert(len(obj.props) - 1
-                                 if obj.text == "/* prototype */" else len(obj.props),
-                                 f"[{key.text}]{params} {rest}")
+            if obj.text == "/* prototype */":
+                body = rest if rest.startswith("{") else f"{{ return {rest}; }}"
+                obj.props.insert(len(obj.props) - 1,
+                                 f"[{key.text}]{params} {body}")
+            elif rest.startswith("{"):
+                obj.props.append(f"[{key.text}]{params} {rest}")
             else:
                 obj.props.append(f"[{key.text}]: {method.text}")
             if obj.text == "/* prototype */":

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.11.0
+
+- Official corpus baseline rises 93/123 -> 95/123.
+- Computed class methods, post-increment switch subjects.
+
 ## 1.10.0
 
 - Official corpus baseline rises 90/123 -> 93/123.
