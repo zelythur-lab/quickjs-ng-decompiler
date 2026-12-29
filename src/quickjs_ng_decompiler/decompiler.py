@@ -254,6 +254,28 @@ def _process(frame, instructions, lo, hi, indent, loops):
             i = j
             continue
 
+        # assignment destructuring via goto: goto Lsrc; Lbody: dup;
+        # for_of_start; ...; iterator_close; ...; Lsrc: src; goto Lbody
+        if ins.name.startswith("goto") and i + 2 < hi and \
+                instructions[i + 1].name == "dup" and \
+                instructions[i + 2].name == "for_of_start":
+            src_idx = by_offset.get(ins.operands[0], hi)
+            names = []
+            j = i + 3
+            while j < hi and instructions[j].name != "iterator_close":
+                if instructions[j].name.startswith("put_"):
+                    names.append(_put_target(frame, instructions[j]))
+                j += 1
+            if names and src_idx < hi:
+                src_hi = src_idx
+                while src_hi < hi and not instructions[src_hi].name.startswith("goto"):
+                    src_hi += 1
+                _process(frame, instructions, src_idx, src_hi, indent, loops)
+                src = frame.pop()
+                statements.append(f"[{', '.join(names)}] = {src.text};")
+                i = src_hi + 1
+                continue
+
         # assignment destructuring: src; for_of_start; for_of_next; drop;
         # put x; ...; iterator_close
         if ins.name == "for_of_start" and i + 1 < hi and \

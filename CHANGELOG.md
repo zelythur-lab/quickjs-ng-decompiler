@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.16.0
+
+- Assignment destructuring via the goto pattern.
+
 ## 1.15.0
 
 - Assignment destructuring, duplicate parameter renaming,
