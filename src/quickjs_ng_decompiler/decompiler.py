@@ -1834,6 +1834,17 @@ def decompile(root, resolve_atom) -> str:
                                       declared=declared))
         exported = []
         for entry in root.exports:
+            if entry[0] == "indirect":
+                _, req_idx, import_name, export_name = entry
+                source = json.dumps(str(root.requested[req_idx]))
+                if str(import_name) == str(export_name):
+                    lines.append(
+                        f"export {{ {import_name} }} from {source};")
+                else:
+                    lines.append(
+                        f"export {{ {import_name} as {export_name} }} "
+                        f"from {source};")
+                continue
             name = str(entry[-1])
             if entry[0] == "local" and entry[1] < len(root.func.closure_vars):
                 local = str(root.func.closure_vars[entry[1]].name)
