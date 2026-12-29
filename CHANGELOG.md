@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.0
+
+- Official corpus baseline rises 98/123 -> 100/123.
+- Destructuring parameters, aliased exports, numeric literal
+  members, hoisted function declaration ordering.
+
 ## 1.12.0
 
 - Official corpus baseline rises 95/123 -> 97/123.

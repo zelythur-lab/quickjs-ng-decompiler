@@ -902,6 +902,7 @@ def _param_info(func, resolve_atom):
     """Detect default/rest parameters from the prologue bytecode."""
     instructions = disassemble(func, resolve_atom)
     defaults = {}
+    patterns = {}
     rest_idx = None
     skip = set()
     for idx, ins in enumerate(instructions):
@@ -923,11 +924,40 @@ def _param_info(func, resolve_atom):
             if frame.stack:
                 defaults[arg_idx] = frame.stack[-1].text
             skip.update(range(idx, j + 2))  # through set_arg and put_loc
-    return defaults, rest_idx, skip
+        if ins.name.startswith("get_arg") and idx + 1 < len(instructions):
+            arg_idx = ins.operands[0]
+            frame = _Frame(func, resolve_atom)
+            if instructions[idx + 1].name == "for_of_start":
+                names = []
+                j = idx + 2
+                while j < len(instructions) and \
+                        instructions[j].name != "iterator_close":
+                    if instructions[j].name.startswith("put_loc"):
+                        names.append(frame.loc_name(instructions[j].operands[0]))
+                    j += 1
+                if names:
+                    patterns[arg_idx] = "[" + ", ".join(names) + "]"
+                    skip.update(range(idx, j + 1))
+            elif instructions[idx + 1].name == "to_object":
+                names = []
+                j = idx + 2
+                while j + 2 < len(instructions) and \
+                        instructions[j].name == "dup" and \
+                        instructions[j + 1].name.startswith("get_field"):
+                    field = str(instructions[j + 1].operands[0])
+                    target = frame.loc_name(instructions[j + 2].operands[0]) \
+                        if instructions[j + 2].name.startswith("put_loc") else field
+                    names.append(field if field == target
+                                 else f"{field}: {target}")
+                    j += 3
+                if names:
+                    patterns[arg_idx] = "{" + ", ".join(names) + "}"
+                    skip.update(range(idx, j + 1))  # through drop
+    return defaults, rest_idx, skip, patterns
 
 
 def _mark_param_prologue(frame, func, resolve_atom):
-    _, _, skip = _param_info(func, resolve_atom)
+    _, _, skip, _ = _param_info(func, resolve_atom)
     frame.skip_indices = skip
 
 
@@ -969,6 +999,11 @@ def _function_source(func: Function, resolve_atom, indent: int,
                           indent, [])
     if statements and statements[-1] == "return;":
         statements.pop()
+    # function declarations hoist; emit them first for stability
+    decls = [s for s in statements if s.startswith(
+        ("function ", "async function ", "function* "))]
+    if decls:
+        statements = decls + [s for s in statements if s not in decls]
     pad = "  " * indent
     return [pad + stmt for stmt in statements]
 
@@ -1144,7 +1179,8 @@ def _exec_one(frame, instructions, i, indent, statements):
             props=[e.text for e in items]))
     elif name in ("get_field", "get_field2"):
         obj = frame.pop()
-        member = Expr(f"{obj.wrap(18)}.{ops[0]}", 18)
+        obj_text = f"({obj.text})" if re.fullmatch(r"\d+", obj.text) else obj.wrap(18)
+        member = Expr(f"{obj_text}.{ops[0]}", 18)
         if name == "get_field2":
             frame.stack.append(obj)
         frame.stack.append(member)
@@ -1566,10 +1602,12 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
 
 
 def _function_expr(func: Function, resolve_atom, indent: int) -> str:
-    defaults, rest_idx, _ = _param_info(func, resolve_atom)
+    defaults, rest_idx, _, patterns = _param_info(func, resolve_atom)
     args = []
     for idx in range(func.arg_count):
-        name = str(func.vardefs[idx].name) if idx < len(func.vardefs) else f"arg{idx}"
+        name = patterns.get(idx) or (
+            str(func.vardefs[idx].name) if idx < len(func.vardefs)
+            else f"arg{idx}")
         if idx == rest_idx:
             name = "..." + name
         elif idx in defaults:
@@ -1643,11 +1681,16 @@ def decompile(root, resolve_atom) -> str:
         exported = []
         for entry in root.exports:
             name = str(entry[-1])
-            if IDENT.match(name):
-                exported.append(name)
-            elif entry[0] == "local" and entry[1] < len(root.func.closure_vars):
+            if entry[0] == "local" and entry[1] < len(root.func.closure_vars):
                 local = str(root.func.closure_vars[entry[1]].name)
-                exported.append(f'{local} as {json.dumps(name)}')
+                if local == name:
+                    exported.append(name)
+                elif IDENT.match(name):
+                    exported.append(f"{local} as {name}")
+                else:
+                    exported.append(f"{local} as {json.dumps(name)}")
+            elif IDENT.match(name):
+                exported.append(name)
         if exported:
             lines.append(f"export {{ {', '.join(exported)} }};")
         return "\n".join(lines)
