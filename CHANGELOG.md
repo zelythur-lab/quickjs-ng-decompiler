@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.17.0
+
+- for-in member targets (for (a.x in obj)).
+
 ## 1.16.0
 
 - Assignment destructuring via the goto pattern.

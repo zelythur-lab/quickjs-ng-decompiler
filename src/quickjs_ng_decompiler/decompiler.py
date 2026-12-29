@@ -196,6 +196,15 @@ def _process(frame, instructions, lo, hi, indent, loops):
             var_name = _put_target(frame, put_ins)
             src = frame.pop()
             body_lo = i + 3
+            member_target = None
+            if i + 4 < hi and instructions[i + 3].name == "swap" and \
+                    instructions[i + 4].name == "put_field":
+                obj_name = _put_target(frame, put_ins) or (
+                    frame.arg_name(put_ins.operands[0])
+                    if put_ins.name.startswith("get_arg") else None)
+                if obj_name:
+                    member_target = f"{obj_name}.{instructions[i + 4].operands[0]}"
+                    body_lo = i + 5
             if put_ins.name == "for_of_start":
                 # array destructuring: for_of_next; drop; put_loc x; ...
                 names = []
@@ -230,8 +239,12 @@ def _process(frame, instructions, lo, hi, indent, loops):
                 kind = "let"
             op = "of" if ins.name != "for_in_start" else "in"
             await_kw = "await " if ins.name == "for_await_of_start" else ""
-            statements.append(
-                f"for {await_kw}({kind} {var_name} {op} {src.text}) {{")
+            if member_target:
+                statements.append(
+                    f"for {await_kw}({member_target} {op} {src.text}) {{")
+            else:
+                statements.append(
+                    f"for {await_kw}({kind} {var_name} {op} {src.text}) {{")
             statements.extend("  " + b for b in body)
             statements.append("}")
             # skip for_of_next, if_false, drop(s), iterator_close
