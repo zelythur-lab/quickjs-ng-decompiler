@@ -721,7 +721,9 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
                       if not s.strip().startswith("throw /*")]
         for k, stmt in enumerate(catch_body):
             if stmt.strip().startswith("return "):
-                catch_body = catch_body[:k + 1]
+                catch_body = catch_body[:k + 1] + [
+                    s2 for s2 in catch_body[k + 1:]
+                    if s2.strip() in ("}", "} else {")]
                 break
         statements.append("try {")
         statements.extend("  " + s for s in try_stmts)
