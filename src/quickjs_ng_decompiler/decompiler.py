@@ -594,13 +594,21 @@ def _process_destructure(frame, instructions, i, hi, indent, loops,
     is_array = instructions[body_lo].name == "for_of_start"
     j = body_lo + 1
     end_idx = None
+    seen_close = False
+    rest_next = False
     while j < hi:
         ins = instructions[j]
-        if ins.name.startswith("goto"):
+        if ins.name == "iterator_close":
+            seen_close = True
+        if ins.name == "array_from" and ins.operands and ins.operands[0] == 0:
+            rest_next = True
+        if ins.name.startswith("goto") and (seen_close or not is_array):
             end_idx = by_offset.get(ins.operands[0], hi)
             break
         if ins.name.startswith("put_"):
-            names.append(_put_target(frame, ins))
+            target = _put_target(frame, ins)
+            names.append(f"...{target}" if rest_next else target)
+            rest_next = False
         j += 1
     if end_idx is None or not names:
         return None
@@ -618,7 +626,7 @@ def _process_destructure(frame, instructions, i, hi, indent, loops,
         pattern = "{" + ", ".join(names) + "}"
     statements.append(f"{kind} {pattern} = {src.text};")
     for n in names:
-        frame.local_declared.add(n)
+        frame.local_declared.add(n.lstrip("."))
     return end_idx
 
 
@@ -705,6 +713,8 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         catch_body = [s for s in catch_body
                       if "stack underflow" not in s
                       and s.strip() not in ("undefined;", "return;")]
+        catch_body = [s for s in catch_body
+                      if not s.strip().startswith("throw /*")]
         for k, stmt in enumerate(catch_body):
             if stmt.strip().startswith("return "):
                 catch_body = catch_body[:k + 1]
@@ -1327,6 +1337,18 @@ def _exec_one(frame, instructions, i, indent, statements):
         frame.pop()  # this
         frame.stack.append(Expr(
             f"{callee.wrap(18)}({', '.join(a.text for a in args)})", 18))
+    elif name == "perm3":
+        c, b, a = frame.pop(), frame.pop(), frame.pop()
+        frame.stack.extend([b, a, c])
+    elif name == "perm4":
+        d, c, b, a = frame.pop(), frame.pop(), frame.pop(), frame.pop()
+        frame.stack.extend([c, a, b, d])
+    elif name == "rot3l":
+        c, b, a = frame.pop(), frame.pop(), frame.pop()
+        frame.stack.extend([b, c, a])
+    elif name == "rot3r":
+        c, b, a = frame.pop(), frame.pop(), frame.pop()
+        frame.stack.extend([c, a, b])
     elif name == "dup":
         frame.stack.append(frame.stack[-1] if frame.stack else Expr("/* dup */"))
     elif name == "drop":
