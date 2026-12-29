@@ -183,7 +183,7 @@ def _process(frame, instructions, lo, hi, indent, loops):
 
         # for-of / for-in: <src>; for_of_start; goto Lnext;
         # put_loc var; body; Lnext: for_of_next; if_false Lbody; drop...
-        if ins.name in ("for_of_start", "for_in_start") and i + 2 < hi \
+        if ins.name in ("for_of_start", "for_in_start", "for_await_of_start") and i + 2 < hi \
                 and instructions[i + 1].name.startswith("goto"):
             next_idx = by_offset.get(instructions[i + 1].operands[0], hi)
             put_ins = instructions[i + 2]
@@ -222,16 +222,29 @@ def _process(frame, instructions, lo, hi, indent, loops):
             if 0 <= vd_idx < len(frame.func.vardefs) and \
                     not frame.func.vardefs[vd_idx].is_const:
                 kind = "let"
-            op = "of" if ins.name == "for_of_start" else "in"
-            statements.append(f"for ({kind} {var_name} {op} {src.text}) {{")
+            op = "of" if ins.name != "for_in_start" else "in"
+            await_kw = "await " if ins.name == "for_await_of_start" else ""
+            statements.append(
+                f"for {await_kw}({kind} {var_name} {op} {src.text}) {{")
             statements.extend("  " + b for b in body)
             statements.append("}")
             # skip for_of_next, if_false, drop(s), iterator_close
             j = next_idx
-            while j < hi and instructions[j].name in (
-                    "for_of_next", "for_in_next", "drop", "iterator_close") \
-                    or (j < hi and instructions[j].name.startswith("if_false")):
-                j += 1
+            if ins.name == "for_await_of_start":
+                while j < hi and instructions[j].name in (
+                        "dup3", "drop", "call_method", "await",
+                        "iterator_get_value_done") or (
+                        j < hi and instructions[j].name.startswith("if_false")):
+                    j += 1
+                if j + 2 < hi and instructions[j].name == "dup" and \
+                        instructions[j + 1].name == "is_undefined" and \
+                        instructions[j + 2].name.startswith("if_true"):
+                    j = by_offset.get(instructions[j + 2].operands[0], hi)
+            else:
+                while j < hi and instructions[j].name in (
+                        "for_of_next", "for_in_next", "drop", "iterator_close") \
+                        or (j < hi and instructions[j].name.startswith("if_false")):
+                    j += 1
             i = j
             continue
 
@@ -978,7 +991,7 @@ def _exec_one(frame, instructions, i, indent, statements):
             f"{left.wrap(left_min)} {op} {right.wrap(prec + 1)}", prec))
     elif name in UNARY:
         operand = frame.pop()
-        frame.stack.append(Expr(f"{UNARY[name]}{operand.wrap(15)}", 15))
+        frame.stack.append(Expr(f"{UNARY[name]}{operand.wrap(15)}", 14))
     elif name in ("inc", "dec"):
         operand = frame.pop()
         if operand.text == "/* index */":
@@ -1103,7 +1116,8 @@ def _exec_one(frame, instructions, i, indent, statements):
             frame.statements.append(f"{text};")
     elif name in ("return", "return_async"):
         value = frame.pop()
-        if func.name != "<eval>" and value.text != "undefined":
+        if func.name != "<eval>" and value.text not in (
+                "undefined", "/* stack underflow */"):
             frame.statements.append(f"return {value.text};")
     elif name == "return_undef":
         if frame.stack and frame.stack[-1].text not in (
@@ -1120,8 +1134,12 @@ def _exec_one(frame, instructions, i, indent, statements):
         args = frame.pop_n(ops[0])
         frame.pop()  # duplicated constructor
         ctor = frame.pop()
-        frame.stack.append(Expr(
-            f"new {ctor.wrap(18)}({', '.join(a.text for a in args)})", 18))
+        if ctor.text == "super":
+            frame.stack.append(Expr(
+                f"super({', '.join(a.text for a in args)})", 18))
+        else:
+            frame.stack.append(Expr(
+                f"new {ctor.wrap(18)}({', '.join(a.text for a in args)})", 18))
     elif name in ("inc_loc", "dec_loc"):
         op = "++" if name == "inc_loc" else "--"
         statements.append(f"{frame.loc_name(ops[0])}{op};")
@@ -1404,7 +1422,24 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         return
     if target == "<ret>":
         if value.text != "undefined":
-            frame.statements.append(f"{value.text};")
+            text = f"({value.text})" if value.text.startswith("{") else value.text
+            frame.statements.append(f"{text};")
+        return
+    if target == "<class_fields_init>" and value.func is not None:
+        body = _function_source(value.func, frame.resolve_atom, 0)
+        fields = []
+        for line in body:
+            text = line.strip()
+            if text.startswith("this."):
+                fields.append(text[5:])
+            elif text.startswith("this["):
+                fields.append(text[4:])
+        for expr in frame.stack:
+            if expr.text.startswith("class ") and expr.props is not None:
+                for field in fields:
+                    expr.props.insert(len(expr.props) - 1, field)
+                _refresh_class_text(frame, expr)
+                break
         return
     if target in ("this", "arguments") or target.startswith(("<", "#")) or "." in target:
         return

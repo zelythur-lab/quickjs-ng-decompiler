@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.7.0
+
+- Private class fields recovered from the fields-init function.
+- `for await...of` recovery.
+- `super()` constructor calls, exponent unary parenthesization,
+  spread object statements.
+
 ## 1.6.0
 
 - Official corpus baseline rises 71/123 -> 82/123.
