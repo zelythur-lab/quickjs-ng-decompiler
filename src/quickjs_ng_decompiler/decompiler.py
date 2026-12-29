@@ -1223,8 +1223,13 @@ def _exec_one(frame, instructions, i, indent, statements):
         if operand.text == "/* index */":
             frame.stack.append(operand)
             return i + 1
-        frame.stack.append(Expr(
-            f"{operand.wrap(15)}{'++' if name == 'inc' else '--'}", 15))
+        if nxt is not None and nxt.name.startswith(("set_loc", "set_arg", "set_var_ref")) \
+                and _put_target(frame, nxt) == operand.text:
+            frame.stack.append(Expr(
+                f"{'++' if name == 'inc' else '--'}{operand.text}", 15))
+        else:
+            frame.stack.append(Expr(
+                f"{operand.wrap(15)} {'+' if name == 'inc' else '-'} 1", 12))
     elif name in ("post_inc", "post_dec"):
         operand = frame.pop()
         suffix = "++" if name == "post_inc" else "--"
@@ -1269,6 +1274,10 @@ def _exec_one(frame, instructions, i, indent, statements):
             frame.statements.append(f"{value.text};")
         elif value.text.startswith("class "):
             frame.stack.append(value)
+        elif target is not None and nxt is not None and nxt.name in (
+                "post_inc", "post_dec", "inc", "dec"):
+            frame.statements.append(f"{target} = {value.text};")
+            frame.stack.append(Expr(target))
         elif target is not None:
             frame.stack.append(Expr(f"{target} = {value.text}", prec=3))
         else:
