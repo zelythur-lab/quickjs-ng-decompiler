@@ -441,7 +441,7 @@ def _process(frame, instructions, lo, hi, indent, loops):
                 any(instructions[k].name in ("yield_star", "async_yield_star")
                     for k in range(i, min(hi, i + 12))):
             src = frame.pop()
-            statements.append(f"yield* {src.text};")
+            yield_star_text = f"yield* {src.text}"
             # skip to the done-exit: get_field value; nip*3; drop
             j = i
             while j + 4 < hi:
@@ -456,6 +456,10 @@ def _process(frame, instructions, lo, hi, indent, loops):
                         j += 1
                     break
                 j += 1
+            if j < hi and instructions[j].name in ("return_undef", "drop"):
+                statements.append(yield_star_text + ";")
+            else:
+                frame.stack.append(Expr(yield_star_text, 2))
             i = j
             continue
 
