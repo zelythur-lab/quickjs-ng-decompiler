@@ -40,9 +40,19 @@ class Expr:
     props: list | None = None  # object literal / class under construction
     func: object = None  # Function object for function expressions
     template: bool = False  # came from to_propkey (template literal part)
+    global_eval: bool = False  # bare global `eval` loaded by get_var
 
     def wrap(self, min_prec: int) -> str:
         return f"({self.text})" if self.prec < min_prec else self.text
+
+
+def _callee_text(callee: Expr) -> str:
+    # A plain call of the bare global eval is indirect eval: direct
+    # eval(x) compiles to OP_eval, never to call. Keep it indirect so
+    # the recovered code does not gain access to the local scope.
+    if callee.global_eval:
+        return "(0, eval)"
+    return callee.wrap(18)
 
 
 def literal(value) -> Expr:
@@ -1261,7 +1271,9 @@ def _exec_one(frame, instructions, i, indent, statements):
             idx = ops[0]
             frame.stack.append(Expr(getattr(frame, f"{kind}_name")(idx)))
     elif name in ("get_var", "get_var_undef"):
-        frame.stack.append(Expr(str(ops[0])))
+        frame.stack.append(Expr(
+            str(ops[0]),
+            global_eval=(name == "get_var" and str(ops[0]) == "eval")))
     elif name.startswith(("put_arg", "put_loc", "put_var_ref")) or name in (
         "put_var", "put_var_init",
     ):
@@ -1346,7 +1358,7 @@ def _exec_one(frame, instructions, i, indent, statements):
         args = frame.pop_n(argc)
         callee = frame.pop()
         frame.stack.append(Expr(
-            f"{callee.wrap(18)}({', '.join(a.text for a in args)})", 18))
+            f"{_callee_text(callee)}({', '.join(a.text for a in args)})", 18))
     elif name == "call_method":
         args = frame.pop_n(ops[0])
         callee = frame.pop()
@@ -1439,7 +1451,20 @@ def _exec_one(frame, instructions, i, indent, statements):
         frame.pop()
         frame.stack.append(Expr(f"import({frame.pop().text})"))
     elif name == "eval":
-        frame.stack.append(Expr(f"eval({frame.pop().text})"))
+        # stack: callee, args... (ops[0] is the argument count)
+        args = frame.pop_n(ops[0] if ops else 1)
+        callee = frame.pop()
+        frame.stack.append(Expr(
+            f"{callee.text}({', '.join(a.text for a in args)})", 18))
+    elif name == "apply_eval":
+        # stack: callee, argument array (direct eval with spread)
+        args = frame.pop()
+        callee = frame.pop()
+        if args.props is not None and len(args.props) == 1 \
+                and args.props[0].startswith("..."):
+            frame.stack.append(Expr(f"{callee.text}({args.props[0]})", 18))
+        else:
+            frame.stack.append(Expr(f"{callee.text}(...{args.text})", 18))
     elif name == "iterator_close":
         frame.pop_n(3)
     elif name.startswith("using_"):
@@ -1527,7 +1552,7 @@ def _exec_one(frame, instructions, i, indent, statements):
             call = f"{func.text}({', '.join(a.text for a in args)})"
         else:
             func = frame.pop()
-            call = f"{func.text}({', '.join(a.text for a in args)})"
+            call = f"{_callee_text(func)}({', '.join(a.text for a in args)})"
         statements.append(f"return {call};")
     elif name == "special_object":
         special = {0: "arguments", 1: "arguments",
@@ -1583,10 +1608,10 @@ def _exec_one(frame, instructions, i, indent, statements):
         if args.props is not None and len(args.props) == 1 \
                 and args.props[0].startswith("..."):
             frame.stack.append(Expr(
-                f"{callee.wrap(18)}({args.props[0]})", 18))
+                f"{_callee_text(callee)}({args.props[0]})", 18))
         else:
             frame.stack.append(Expr(
-                f"{callee.wrap(18)}(...{args.text})", 18))
+                f"{_callee_text(callee)}(...{args.text})", 18))
     elif name in ("close_loc", "check_ctor", "initial_yield",
                   "nip_catch", "gosub", "ret"):
         pass
