@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.14.0
+
+- Official corpus baseline rises 100/123 -> 102/123.
+- Rest parameter stack value, try/catch/finally artefacts,
+  array index define_field.
+
 ## 1.13.0
 
 - Official corpus baseline rises 98/123 -> 100/123.

@@ -177,6 +177,9 @@ def _process(frame, instructions, lo, hi, indent, loops):
     i = lo
     while i < hi:
         if i in frame.skip_indices:
+            if instructions[i].name == "rest":
+                frame.stack.append(Expr(
+                    frame.arg_name(instructions[i].operands[0])))
             i += 1
             continue
         ins = instructions[i]
@@ -618,6 +621,9 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
                                      indent, loops)
             if end_idx is None:
                 end_idx = ret_idx + 1
+        catch_body = [s for s in catch_body
+                      if "stack underflow" not in s
+                      and s.strip() not in ("undefined;", "return;")]
         statements.append("try {")
         statements.extend("  " + s for s in try_stmts)
         if has_catch:
@@ -909,7 +915,7 @@ def _param_info(func, resolve_atom):
         if ins.name == "rest":
             rest_idx = ins.operands[0]
             # rest; set_loc; put_arg sequence
-            skip.update({idx, idx + 1, idx + 2})
+            skip.update({idx, idx + 1})
         if ins.name.startswith("get_arg") and idx + 2 < len(instructions) \
                 and instructions[idx + 1].name == "dup" \
                 and instructions[idx + 2].name == "is_undefined":
@@ -1166,9 +1172,17 @@ def _exec_one(frame, instructions, i, indent, statements):
         value, obj = frame.pop(), frame.pop()
         if obj.props is not None:
             key = str(ops[0])
-            key_text = key if IDENT.match(key) else json.dumps(key)
-            obj.props.append(f"{key_text}: {value.text}")
-            obj.text = "{" + ", ".join(obj.props) + "}"
+            if obj.text.startswith("[") and key.isdigit():
+                idx = int(key)
+                while len(obj.props) <= idx:
+                    obj.props.append("undefined")
+                obj.props[idx] = value.text
+                obj.text = "[" + ", ".join(obj.props) + "]"
+            else:
+                key_text = key if IDENT.match(key) else json.dumps(key)
+                obj.props.append(f"{key_text}: {value.text}")
+                obj.text = "{" + ", ".join(
+                    m for m in obj.props if isinstance(m, str)) + "}"
             frame.stack.append(obj)
         else:
             frame.stack.append(Expr(f"/* define_field {ops[0]} */"))
