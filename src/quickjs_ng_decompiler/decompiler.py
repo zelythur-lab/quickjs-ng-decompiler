@@ -271,6 +271,29 @@ def _process(frame, instructions, lo, hi, indent, loops):
         # for_of_start; ...; iterator_close; ...; Lsrc: src; goto Lbody
         if ins.name.startswith("goto") and i + 2 < hi and \
                 instructions[i + 1].name == "dup" and \
+                instructions[i + 2].name == "to_object":
+            src_idx = by_offset.get(ins.operands[0], hi)
+            names = []
+            j = i + 3
+            while j + 2 < hi and instructions[j].name == "dup" and \
+                    instructions[j + 1].name.startswith("get_field"):
+                field = str(instructions[j + 1].operands[0])
+                target = _put_target(frame, instructions[j + 2])
+                names.append(field if field == target
+                             else f"{field}: {target}")
+                j += 3
+            if names and src_idx < hi:
+                src_hi = src_idx
+                while src_hi < hi and not instructions[src_hi].name.startswith("goto"):
+                    src_hi += 1
+                _process(frame, instructions, src_idx, src_hi, indent, loops)
+                src = frame.pop()
+                statements.append(
+                    f"({{{', '.join(names)}}} = {src.text});")
+                i = src_hi + 1
+                continue
+        if ins.name.startswith("goto") and i + 2 < hi and \
+                instructions[i + 1].name == "dup" and \
                 instructions[i + 2].name == "for_of_start":
             src_idx = by_offset.get(ins.operands[0], hi)
             names = []
@@ -1004,7 +1027,17 @@ def _param_info(func, resolve_atom):
                         names.append(frame.loc_name(instructions[j].operands[0]))
                     j += 1
                 if names:
-                    patterns[arg_idx] = "[" + ", ".join(names) + "]"
+                    seen_n = set()
+                    deduped = []
+                    for n in names:
+                        if n in seen_n:
+                            k = 2
+                            while f"{n}${k}" in seen_n:
+                                k += 1
+                            n = f"{n}${k}"
+                        seen_n.add(n)
+                        deduped.append(n)
+                    patterns[arg_idx] = "[" + ", ".join(deduped) + "]"
                     skip.update(range(idx, j + 1))
             elif instructions[idx + 1].name == "to_object":
                 names = []

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.18.0
+
+- Object assignment destructuring, duplicate destructuring
+  parameter names.
+
 ## 1.17.0
 
 - for-in member targets (for (a.x in obj)).
