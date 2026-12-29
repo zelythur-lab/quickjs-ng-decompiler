@@ -327,15 +327,55 @@ def _process(frame, instructions, lo, hi, indent, loops):
                              statements, by_offset)
             continue
 
-        # yield statement: expr; yield; if_false L; return_async; L: drop
+        # yield: expr; yield; if_false L; return_async; L: drop|put...
         if ins.name == "yield":
             value = frame.pop()
-            statements.append(f"yield {value.text};")
+            if value.text.startswith("await await "):
+                value = Expr(value.text[6:])
             i += 1
-            if i + 2 < hi and instructions[i].name.startswith("if_false") \
-                    and instructions[i + 1].name == "return_async" \
-                    and instructions[i + 2].name == "drop":
-                i += 3
+            if i + 3 < hi and instructions[i].name.startswith("if_false") \
+                    and instructions[i + 1].name == "await" \
+                    and instructions[i + 2].name == "return_async":
+                if instructions[i + 3].name == "drop":
+                    statements.append(f"yield {value.text};")
+                    i += 4
+                else:
+                    frame.stack.append(Expr(f"yield {value.text}", 2))
+                    i += 3
+            elif i + 2 < hi and instructions[i].name.startswith("if_false") \
+                    and instructions[i + 1].name == "return_async":
+                if instructions[i + 2].name == "drop":
+                    statements.append(f"yield {value.text};")
+                    i += 3
+                else:
+                    frame.stack.append(Expr(f"yield {value.text}", 2))
+                    i += 2
+            else:
+                frame.stack.append(Expr(f"yield {value.text}", 2))
+            continue
+
+        # yield*: src; for_of_start; drop; ... iterator_next loop
+        if ins.name == "for_of_start" and i + 3 < hi and \
+                instructions[i + 1].name == "drop" and \
+                any(instructions[k].name in ("yield_star", "async_yield_star")
+                    for k in range(i, min(hi, i + 12))):
+            src = frame.pop()
+            statements.append(f"yield* {src.text};")
+            # skip to the done-exit: get_field value; nip*3; drop
+            j = i
+            while j + 4 < hi:
+                if instructions[j].name == "get_field" and \
+                        str(instructions[j].operands[0]) == "value" and \
+                        instructions[j + 1].name == "nip" and \
+                        instructions[j + 2].name == "nip" and \
+                        instructions[j + 3].name == "nip" and \
+                        j + 4 < hi and instructions[j + 4].name == "drop":
+                    j += 4
+                    if j < hi and instructions[j].name == "drop":
+                        j += 1
+                    break
+                j += 1
+            i = j
             continue
 
         # short-circuit: dup; if_false/if_true L; drop; rhs; L:
@@ -428,6 +468,9 @@ def _process_switch(frame, instructions, i, hi, indent, loops,
             if end_idx is not None and p >= end_idx:
                 break
             continue
+        if ins.name == "drop":
+            end_idx = p
+            break
         # default body (or trailing code) until switch end
         body_hi = end_idx if end_idx is not None else hi
         if p < body_hi:
@@ -797,6 +840,7 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
                     t_idx = by_offset.get(t)
                     if t_idx is not None and back_idx - t_idx <= 6:
                         continue_offset = t
+    tail_increment = False
     if continue_offset is None:
         # increment tail pattern (get/post_inc/put/drop) with no continue
         # jumping to the head: safe to present as a for-loop increment
@@ -810,6 +854,7 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
                 and tail[1].name in ("post_inc", "post_dec") \
                 and tail[2].name.startswith("put_") and tail[3].name == "drop":
             continue_offset = tail[0].offset
+            tail_increment = True
     body_hi = by_offset[continue_offset] if continue_offset else back_idx
 
     loop_ctx = {"head": head_offset, "end": end_offset,
@@ -834,8 +879,8 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
         if re.match(rf"(let|var|const) {re.escape(var)} = ", prev) or \
                 re.match(rf"{re.escape(var)} = ", prev):
             init = prev.rstrip(";")
-            statements.pop()
-    if init is not None and len(increment_stmts) == 1:
+    if init is not None and len(increment_stmts) == 1 and not tail_increment:
+        statements.pop()
         inc = increment_stmts[0].rstrip(";")
         statements.append(f"for ({init}; {cond_text}; {inc}) {{")
         statements.extend("  " + s for s in body)
@@ -949,6 +994,12 @@ def _exec_one(frame, instructions, i, indent, statements):
         if target is not None:
             frame.statements.append(f"{target} = {value.text};")
             return i + 3
+    if name == "dup" and nxt is not None and nxt.name.startswith("put_"):
+        target = _put_target(frame, nxt)
+        if target is not None and not target.startswith("<"):
+            value = frame.pop()
+            frame.stack.append(Expr(f"{target} = {value.text}", 2))
+            return i + 2
 
     if name.startswith("push_") and name[5:].isdigit():
         frame.stack.append(Expr(name[5:]))
@@ -963,7 +1014,7 @@ def _exec_one(frame, instructions, i, indent, statements):
             raw = json.loads(pattern.text)
         except Exception:
             raw = pattern.text.strip('"')
-        frame.stack.append(Expr("/" + raw.replace("/", "\\/") + "/"))
+        frame.stack.append(Expr("/" + re.sub(r"(?<!\\)/", r"\\/", raw) + "/"))
     elif name == "push_minus1":
         frame.stack.append(Expr("-1", prec=15))
     elif name in ("push_i8", "push_i16", "push_i32"):

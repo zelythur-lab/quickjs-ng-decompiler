@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.0
+
+- Official corpus baseline rises 84/123 -> 90/123.
+- Generator yield as expression, yield*, assignment expressions
+  (dup+put), switch without default, regexp slash escaping,
+  while/for loop form stability.
+
 ## 1.8.0
 
 - Official corpus baseline rises 82/123 -> 84/123.

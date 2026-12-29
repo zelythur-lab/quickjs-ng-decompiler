@@ -82,7 +82,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
 Against the QuickJS-NG official test suite (`tests/*.js`, 127 files),
-the current round-trip pass rate is **84/123** (4 files qjsc itself
+the current round-trip pass rate is **90/123** (4 files qjsc itself
 cannot compile standalone). Run it with:
 
 ```sh
