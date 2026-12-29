@@ -944,6 +944,17 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
     continue_offset = None
     for idx in range(body_lo, back_idx):
         ins = instructions[idx]
+        # yield guard (yield; if_false L; [await;] return_async; L: drop)
+        # jumps into the tail but is not a continue: L is the drop of the
+        # sent value, the increment (if any) starts after it
+        if ins.name.startswith("if_false") and idx > body_lo \
+                and instructions[idx - 1].name == "yield" \
+                and idx + 1 < back_idx and (
+                    instructions[idx + 1].name == "return_async"
+                    or (instructions[idx + 1].name == "await"
+                        and idx + 2 < back_idx
+                        and instructions[idx + 2].name == "return_async")):
+            continue
         if _is_jump(ins.name) and ins.operands:
             t = ins.operands[0]
             if instructions[body_lo].offset < t < instructions[back_idx].offset \
