@@ -1567,8 +1567,8 @@ def _exec_one(frame, instructions, i, indent, statements):
         pass
     elif name == "apply":
         args = frame.pop()
-        callee = frame.pop()
         frame.pop()  # this
+        callee = frame.pop()
         if args.props is not None and len(args.props) == 1 \
                 and args.props[0].startswith("..."):
             frame.stack.append(Expr(
