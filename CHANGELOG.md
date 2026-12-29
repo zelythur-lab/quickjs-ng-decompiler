@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0
+
+- Official corpus baseline rises 40/123 -> 60/123.
+- Namespace/default/aliased imports, module-level declarations,
+  private fields, tail-call method fix, and flushing the final
+  expression statement before `return_undef`.
+
 ## 1.3.0
 
 - Official corpus baseline rises 25/123 -> 40/123.

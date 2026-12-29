@@ -857,8 +857,10 @@ def _mark_param_prologue(frame, func, resolve_atom):
 
 
 def _function_source(func: Function, resolve_atom, indent: int,
-                     exports=None) -> list[str]:
+                     exports=None, declared=None) -> list[str]:
     frame = _Frame(func, resolve_atom)
+    for name, kind in (declared or {}).items():
+        frame.declared[name] = kind
     for name in exports or []:
         frame.declared[name] = "const"
     _mark_param_prologue(frame, func, resolve_atom)
@@ -1063,6 +1065,9 @@ def _exec_one(frame, instructions, i, indent, statements):
         if func.name != "<eval>" and value.text != "undefined":
             frame.statements.append(f"return {value.text};")
     elif name == "return_undef":
+        if frame.stack and frame.stack[-1].text not in (
+                "undefined", "/* stack underflow */"):
+            frame.statements.append(f"{frame.pop().text};")
         if func.name != "<eval>":
             frame.statements.append("return;")
     elif name == "await":
@@ -1119,6 +1124,22 @@ def _exec_one(frame, instructions, i, indent, statements):
         for k in range(pushes):
             frame.stack.append(kept[k] if k < len(kept)
                                else Expr("undefined"))
+    elif name == "private_symbol":
+        frame.stack.append(Expr(f"#{ops[0]}"))
+    elif name in ("get_private_field", "put_private_field"):
+        symbol = frame.pop(); obj = frame.pop()
+        if name == "get_private_field":
+            frame.stack.append(Expr(f"{obj.text}.{symbol.text}"))
+        else:
+            value = frame.pop()
+            statements.append(f"{obj.text}.{symbol.text} = {value.text};")
+    elif name == "define_private_field":
+        value = frame.pop(); symbol = frame.pop(); obj = frame.pop()
+        statements.append(f"{obj.text}.{symbol.text} = {value.text};")
+        frame.stack.append(obj)
+    elif name == "private_in":
+        obj = frame.pop(); symbol = frame.pop()
+        frame.stack.append(Expr(f"{symbol.text} in {obj.text}", 10))
     elif name == "define_method_computed":
         method = frame.pop(); key = frame.pop(); obj = frame.pop()
         if obj.props is not None:
@@ -1151,6 +1172,8 @@ def _exec_one(frame, instructions, i, indent, statements):
     elif name == "typeof_is_function":
         frame.stack.append(Expr(
             f"typeof {frame.pop().text} === \"function\"", 9))
+    elif name == "throw_error":
+        frame.stack.append(Expr(f"/* throw_error {ops[0]} */"))
     elif name == "is_null":
         frame.stack.append(Expr(f"{frame.pop().text} === null", 9))
     elif name == "delete":
@@ -1163,9 +1186,9 @@ def _exec_one(frame, instructions, i, indent, statements):
         argc = ops[0] if ops else 0
         args = [frame.pop() for _ in range(argc)][::-1]
         if name == "tail_call_method":
-            this = frame.pop()
             func = frame.pop()
-            call = f"{this.text}.{func.text.split('.')[-1]}({', '.join(a.text for a in args)})"
+            frame.pop()  # this
+            call = f"{func.text}({', '.join(a.text for a in args)})"
         else:
             func = frame.pop()
             call = f"{func.text}({', '.join(a.text for a in args)})"
@@ -1342,7 +1365,7 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         if value.text != "undefined":
             frame.statements.append(f"{value.text};")
         return
-    if target in ("this", "arguments") or target.startswith("<"):
+    if target in ("this", "arguments") or target.startswith(("<", "#")):
         return
     if value.text.startswith("function ") and name.startswith("put_var_ref"):
         frame.statements.append(value.text)
@@ -1424,12 +1447,28 @@ def decompile(root, resolve_atom) -> str:
     if isinstance(root, Module):
         lines = []
         for var_idx, import_name, req_idx in root.imports:
-            lines.append(
-                f"import {{ {import_name} }} from {json.dumps(str(root.requested[req_idx]))};"
-            )
+            local = (str(root.func.closure_vars[var_idx].name)
+                     if var_idx < len(root.func.closure_vars)
+                     else str(import_name))
+            source = json.dumps(str(root.requested[req_idx]))
+            if str(import_name) == "*":
+                lines.append(f"import * as {local} from {source};")
+            elif str(import_name) == "default":
+                lines.append(f"import {local} from {source};")
+            elif local != str(import_name):
+                lines.append(
+                    f"import {{ {import_name} as {local} }} from {source};")
+            else:
+                lines.append(f"import {{ {import_name} }} from {source};")
         exported_names = [str(e[-1]) for e in root.exports]
+        declared = {
+            str(cv.name): ("const" if cv.is_const else "let")
+            for cv in root.func.closure_vars
+            if not str(cv.name).startswith("<")
+        }
         lines.extend(_function_source(root.func, resolve_atom, 0,
-                                      exports=exported_names))
+                                      exports=exported_names,
+                                      declared=declared))
         exported = [str(e[-1]) for e in root.exports]
         if exported:
             lines.append(f"export {{ {', '.join(exported)} }};")
