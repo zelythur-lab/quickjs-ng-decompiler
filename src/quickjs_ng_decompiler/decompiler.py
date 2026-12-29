@@ -516,6 +516,8 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         finally_target = None
         # trailing artefacts before handler: drop/goto/undefined/gosub/drop
         k = body_hi
+        if k > i + 1 and instructions[k - 1].name == "return_undef":
+            k -= 1
         if k > i + 1 and instructions[k - 1].name.startswith("goto"):
             end_idx = by_offset.get(instructions[k - 1].operands[0], hi)
             k -= 1
@@ -588,6 +590,7 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         return end_idx if end_idx is not None else hi
     base = len(frame.stack)
     try_stmts = _process(frame, instructions, i + 1, nip_idx, indent, loops)
+    try_stmts = [s for s in try_stmts if "stack underflow" not in s]
     if len(frame.stack) > base:
         value = frame.pop()
         if value.text != "/* stack underflow */":
@@ -818,6 +821,9 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
     if continue_offset:
         increment_stmts = _process(frame, instructions, body_hi, back_idx,
                                    indent, loops + [loop_ctx])
+        increment_stmts = [s for s in increment_stmts
+                           if "/* goto" not in s
+                           and "stack underflow" not in s]
 
     # for-loop form if previous statement initializes the increment var
     init = None
@@ -829,8 +835,8 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
                 re.match(rf"{re.escape(var)} = ", prev):
             init = prev.rstrip(";")
             statements.pop()
-    if init is not None:
-        inc = "; ".join(s.rstrip(";") for s in increment_stmts)
+    if init is not None and len(increment_stmts) == 1:
+        inc = increment_stmts[0].rstrip(";")
         statements.append(f"for ({init}; {cond_text}; {inc}) {{")
         statements.extend("  " + s for s in body)
         statements.append("}")
@@ -1204,9 +1210,13 @@ def _exec_one(frame, instructions, i, indent, statements):
         if obj.props is not None:
             params, _, rest = method.text.partition(" => ")
             if rest.startswith("{"):
-                obj.props.append(f"[{key.text}]{params} {rest}")
+                obj.props.insert(len(obj.props) - 1
+                                 if obj.text == "/* prototype */" else len(obj.props),
+                                 f"[{key.text}]{params} {rest}")
             else:
                 obj.props.append(f"[{key.text}]: {method.text}")
+            if obj.text == "/* prototype */":
+                _refresh_class_text(frame, obj)
             frame.stack.append(obj)
         else:
             frame.stack.append(Expr(
@@ -1254,7 +1264,9 @@ def _exec_one(frame, instructions, i, indent, statements):
         statements.append(f"return {call};")
     elif name == "special_object":
         special = {0: "arguments", 1: "arguments",
-                   3: "new.target", 6: "import.meta"}.get(
+                   2: str(func.name) if func.name else "/* this_func */",
+                   3: "new.target", 6: "import.meta",
+                   7: "Object.create(null)"}.get(
                        ops[0] if ops else -1, "/* special_object */")
         frame.stack.append(Expr(special))
     elif name == "to_propkey":
@@ -1441,7 +1453,7 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
                 _refresh_class_text(frame, expr)
                 break
         return
-    if target in ("this", "arguments") or target.startswith(("<", "#")) or "." in target:
+    if target in ("this", "arguments") or target == value.text or target.startswith(("<", "#")) or "." in target:
         return
     if value.text.startswith("function ") and name.startswith("put_var_ref"):
         frame.statements.append(value.text)

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.0
+
+- Official corpus baseline rises 82/123 -> 84/123.
+- this_func special object, computed class methods, loop increment
+  filtering, try-body return trimming.
+
 ## 1.7.0
 
 - Private class fields recovered from the fields-init function.
