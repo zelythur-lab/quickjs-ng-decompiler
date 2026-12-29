@@ -182,7 +182,31 @@ def _process(frame, instructions, lo, hi, indent, loops):
             put_ins = instructions[i + 2]
             var_name = _put_target(frame, put_ins)
             src = frame.pop()
-            body = _process(frame, instructions, i + 3, next_idx, indent,
+            body_lo = i + 3
+            if put_ins.name == "for_of_start":
+                # array destructuring: for_of_next; drop; put_loc x; ...
+                names = []
+                j = i + 3
+                while j < next_idx and instructions[j].name != "iterator_close":
+                    if instructions[j].name.startswith("put_loc"):
+                        names.append(_put_target(frame, instructions[j]))
+                    j += 1
+                var_name = "[" + ", ".join(names) + "]"
+                body_lo = j + 1
+            elif put_ins.name == "to_object":
+                # object destructuring: get_field2 'x'; put_loc x; ...; drop
+                names = []
+                j = i + 3
+                while j < next_idx and instructions[j].name.startswith(
+                        ("get_field", "put_loc")):
+                    if instructions[j].name.startswith("get_field"):
+                        names.append(str(instructions[j].operands[0]))
+                    j += 1
+                if j < next_idx and instructions[j].name == "drop":
+                    j += 1
+                var_name = "{" + ", ".join(names) + "}"
+                body_lo = j
+            body = _process(frame, instructions, body_lo, next_idx, indent,
                             loops + [{"head": instructions[i + 2].offset,
                                       "end": -1, "continue": -1}])
             kind = "const"
@@ -466,8 +490,82 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
                 break
             depth -= 1
     if nip_idx is None:
-        statements.append("/* unsupported: catch */")
-        return i + 1
+        # statement try: catch Lh; body; drop; goto Lend; Lh: ...
+        body_hi = catch_idx
+        end_idx = None
+        finally_target = None
+        # trailing artefacts before handler: drop/goto/undefined/gosub/drop
+        k = body_hi
+        if k > i + 1 and instructions[k - 1].name.startswith("goto"):
+            end_idx = by_offset.get(instructions[k - 1].operands[0], hi)
+            k -= 1
+        if k > i + 1 and instructions[k - 1].name == "drop":
+            k -= 1  # catch slot
+        if k > i + 1 and instructions[k - 1].name == "gosub":
+            finally_target = instructions[k - 1].operands[0]
+            k -= 1
+            if k > i + 1 and instructions[k - 1].name == "undefined":
+                k -= 1
+            if k > i + 1 and instructions[k - 1].name == "drop":
+                k -= 1
+        try_stmts = _process(frame, instructions, i + 1, k, indent, loops)
+        j = catch_idx
+        catch_var = None
+        catch_body = []
+        has_catch = False
+        if j < hi and instructions[j].name == "gosub":
+            # finally only: Lh: gosub Lfin; throw; Lfin: body; ret; Lend:
+            finally_target = instructions[j].operands[0]
+        else:
+            has_catch = True
+            if j < hi and instructions[j].name.startswith("put_loc"):
+                catch_var = frame.loc_name(instructions[j].operands[0])
+                j += 1
+            elif j < hi and instructions[j].name == "drop":
+                j += 1
+            if j < hi and instructions[j].name == "catch":
+                guard = by_offset.get(instructions[j].operands[0], hi)
+                ck = guard
+                if ck > j + 1 and instructions[ck - 1].name.startswith("goto"):
+                    end_idx = by_offset.get(instructions[ck - 1].operands[0], hi)
+                    ck -= 1
+                if ck > j + 1 and instructions[ck - 1].name == "drop":
+                    ck -= 1
+                if ck > j + 1 and instructions[ck - 1].name == "gosub":
+                    finally_target = instructions[ck - 1].operands[0]
+                    ck -= 1
+                    if ck > j + 1 and instructions[ck - 1].name == "undefined":
+                        ck -= 1
+                catch_body = _process(frame, instructions, j + 1, ck,
+                                      indent, loops)
+                if finally_target is None and end_idx is None:
+                    end_idx = guard + 1 if guard < hi else hi
+            else:
+                catch_body = _process(frame, instructions, j,
+                                      end_idx or hi, indent, loops)
+        finally_stmts = []
+        if finally_target is not None:
+            fin_idx = by_offset.get(finally_target, hi)
+            ret_idx = fin_idx
+            while ret_idx < hi and instructions[ret_idx].name != "ret":
+                ret_idx += 1
+            finally_stmts = _process(frame, instructions, fin_idx, ret_idx,
+                                     indent, loops)
+            if end_idx is None:
+                end_idx = ret_idx + 1
+        statements.append("try {")
+        statements.extend("  " + s for s in try_stmts)
+        if has_catch:
+            if catch_var:
+                statements.append(f"}} catch ({catch_var}) {{")
+            else:
+                statements.append("} catch {")
+            statements.extend("  " + s for s in catch_body)
+        if finally_stmts:
+            statements.append("} finally {")
+            statements.extend("  " + s for s in finally_stmts)
+        statements.append("}")
+        return end_idx if end_idx is not None else hi
     base = len(frame.stack)
     try_stmts = _process(frame, instructions, i + 1, nip_idx, indent, loops)
     if len(frame.stack) > base:
@@ -978,6 +1076,81 @@ def _exec_one(frame, instructions, i, indent, statements):
         ctor = frame.pop()
         frame.stack.append(Expr(
             f"new {ctor.wrap(18)}({', '.join(a.text for a in args)})", 18))
+    elif name in ("inc_loc", "dec_loc"):
+        op = "++" if name == "inc_loc" else "--"
+        statements.append(f"{frame.loc_name(ops[0])}{op};")
+    elif name == "add_loc":
+        statements.append(f"{frame.loc_name(ops[0])} += {frame.pop().text};")
+    elif name == "nip":
+        top = frame.pop(); frame.pop(); frame.stack.append(top)
+    elif name == "nip1":
+        a, b = frame.pop(), frame.pop(); frame.pop()
+        frame.stack.extend([b, a])
+    elif name in ("insert2", "insert3", "insert4"):
+        n = int(name[-1])
+        items = frame.pop_n(n)
+        frame.stack.append(items[-1])
+        frame.stack.extend(items)
+    elif name == "typeof_is_undefined":
+        frame.stack.append(Expr(
+            f"typeof {frame.pop().text} === \"undefined\"", 9))
+    elif name == "get_super":
+        frame.pop()
+        frame.stack.append(Expr("super"))
+    elif name == "get_super_value":
+        key = frame.pop(); frame.pop(); frame.pop()
+        frame.stack.append(Expr(f"super[{key.text}]"))
+    elif name == "import":
+        frame.pop()
+        frame.stack.append(Expr(f"import({frame.pop().text})"))
+    elif name == "eval":
+        frame.stack.append(Expr(f"eval({frame.pop().text})"))
+    elif name == "iterator_close":
+        frame.pop_n(3)
+    elif name.startswith("using_"):
+        # explicit resource management: keep stack shape, drop semantics
+        pops = {"using_dispose_init": 0, "using_dispose": 1,
+                "using_dispose_async": 0, "using_dispose_merge": 2,
+                "using_dispose_end": 1, "using_check": 1}.get(name, 0)
+        pushes = {"using_dispose_init": 1, "using_dispose": 1,
+                  "using_dispose_async": 1, "using_dispose_merge": 1,
+                  "using_dispose_end": 0, "using_check": 2}.get(name, 0)
+        kept = frame.pop_n(pops)
+        for k in range(pushes):
+            frame.stack.append(kept[k] if k < len(kept)
+                               else Expr("undefined"))
+    elif name == "define_method_computed":
+        method = frame.pop(); key = frame.pop(); obj = frame.pop()
+        if obj.props is not None:
+            params, _, rest = method.text.partition(" => ")
+            if rest.startswith("{"):
+                obj.props.append(f"[{key.text}]{params} {rest}")
+            else:
+                obj.props.append(f"[{key.text}]: {method.text}")
+            frame.stack.append(obj)
+        else:
+            frame.stack.append(Expr(
+                f"Object.defineProperty({obj.text}, {key.text}, "
+                f"{{ value: {method.text} }})"))
+    elif name in ("with_get_var", "with_get_ref", "with_make_ref"):
+        frame.pop()
+        frame.stack.append(Expr(str(ops[0])))
+    elif name == "set_name_computed":
+        pass  # key, func stay on stack
+    elif name in ("get_array_el2", "to_propkey2"):
+        key = frame.pop(); obj = frame.pop()
+        frame.stack.append(obj); frame.stack.append(key)
+        if name == "get_array_el2":
+            frame.stack.append(Expr(f"{obj.text}[{key.text}]"))
+    elif name in ("check_object", "set_home_object"):
+        pass
+    elif name == "dup2":
+        frame.stack.extend(frame.stack[-2:])
+    elif name == "dup3":
+        frame.stack.extend(frame.stack[-3:])
+    elif name == "typeof_is_function":
+        frame.stack.append(Expr(
+            f"typeof {frame.pop().text} === \"function\"", 9))
     elif name == "is_null":
         frame.stack.append(Expr(f"{frame.pop().text} === null", 9))
     elif name == "delete":

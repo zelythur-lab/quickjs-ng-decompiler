@@ -25,8 +25,12 @@ BAD = ("unsupported:", "stack underflow", "/* goto", "/* switch */")
 
 def recover(qjsc, src_path, tmp, tag):
     qbc = pathlib.Path(tmp) / f"{tag}.qbc"
+    text = pathlib.Path(src_path).read_text(errors="ignore")
+    module = any(line.startswith(("import ", "export "))
+                 for line in text.splitlines())
     proc = subprocess.run(
-        [qjsc, "-b", "-s", "-s", "-o", str(qbc), str(src_path)],
+        [qjsc, "-b"] + (["-m"] if module else []) +
+        ["-s", "-s", "-o", str(qbc), str(src_path)],
         capture_output=True, text=True)
     if proc.returncode != 0:
         first = (proc.stderr.strip().splitlines() or [""])[0]

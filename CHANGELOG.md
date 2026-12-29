@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.0
+
+- Official corpus baseline rises 25/123 -> 40/123.
+- Statement try/catch/finally recovery (previously only the
+  return-in-try shape), for-of array/object destructuring,
+  computed methods, `with` variable reads, and a batch of opcodes:
+  inc_loc/dec_loc/add_loc, nip/insert/dup shuffles, eval, dynamic
+  import, get_super, typeof checks, iterator_close, using_*.
+
 ## 1.2.0
 
 - Multi-module bytecode support: qjsc writes imported modules as
