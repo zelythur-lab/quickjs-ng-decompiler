@@ -92,6 +92,7 @@ class _Frame:
     skip_indices: set = field(default_factory=set)
     loc_rename: dict = field(default_factory=dict)
     var_ref_rename: dict = field(default_factory=dict)
+    arg_rename: dict = field(default_factory=dict)
     emitted_funcs: set = field(default_factory=set)
 
     def pop(self) -> Expr:
@@ -102,6 +103,8 @@ class _Frame:
         return items[::-1]
 
     def arg_name(self, idx: int) -> str:
+        if idx in self.arg_rename:
+            return self.arg_rename[idx]
         if idx < len(self.func.vardefs):
             return str(self.func.vardefs[idx].name)
         return f"arg{idx}"
@@ -250,6 +253,23 @@ def _process(frame, instructions, lo, hi, indent, loops):
                     j += 1
             i = j
             continue
+
+        # assignment destructuring: src; for_of_start; for_of_next; drop;
+        # put x; ...; iterator_close
+        if ins.name == "for_of_start" and i + 1 < hi and \
+                instructions[i + 1].name == "for_of_next":
+            names = []
+            j = i + 1
+            while j < hi and instructions[j].name != "iterator_close":
+                if instructions[j].name.startswith("put_"):
+                    names.append(_put_target(frame, instructions[j]))
+                j += 1
+            if names and j < hi:
+                src = frame.pop()
+                statements.append(
+                    f"[{', '.join(names)}] = {src.text};")
+                i = j + 1
+                continue
 
         # module function hoisting guard: push_this; if_false L; ...
         if ins.name == "push_this" and i + 1 < hi \
@@ -466,6 +486,9 @@ def _process_switch(frame, instructions, i, hi, indent, loops,
                 body_hi -= 1
             body = _process(frame, instructions, body_lo, body_hi, indent,
                             loops + [{"head": -1, "end": -2, "continue": -1}])
+            body = [b for b in body if b.strip() != f"{subject.text};"]
+            if body and body[-1].strip() == "return;":
+                body.pop()
             cases.append((values, body))
             p = next_p
             if end_idx is not None and p >= end_idx:
@@ -624,6 +647,10 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         catch_body = [s for s in catch_body
                       if "stack underflow" not in s
                       and s.strip() not in ("undefined;", "return;")]
+        for k, stmt in enumerate(catch_body):
+            if stmt.strip().startswith("return "):
+                catch_body = catch_body[:k + 1]
+                break
         statements.append("try {")
         statements.extend("  " + s for s in try_stmts)
         if has_catch:
@@ -970,8 +997,17 @@ def _mark_param_prologue(frame, func, resolve_atom):
 def _function_source(func: Function, resolve_atom, indent: int,
                      exports=None, declared=None) -> list[str]:
     frame = _Frame(func, resolve_atom)
-    seen = {str(func.vardefs[i].name) for i in range(
-        min(func.arg_count, len(func.vardefs)))}
+    seen = set()
+    for i in range(min(func.arg_count, len(func.vardefs))):
+        name = str(func.vardefs[i].name)
+        if name in seen and name != "None":
+            n = 2
+            while f"{name}${n}" in seen:
+                n += 1
+            frame.arg_rename[i] = f"{name}${n}"
+            seen.add(frame.arg_rename[i])
+        else:
+            seen.add(name)
     for idx, cv in enumerate(func.closure_vars):
         name = str(cv.name)
         if name in seen and not name.startswith("<"):
@@ -1618,10 +1654,17 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
 def _function_expr(func: Function, resolve_atom, indent: int) -> str:
     defaults, rest_idx, _, patterns = _param_info(func, resolve_atom)
     args = []
+    seen_args = set()
     for idx in range(func.arg_count):
         name = patterns.get(idx) or (
             str(func.vardefs[idx].name) if idx < len(func.vardefs)
             else f"arg{idx}")
+        if name in seen_args and name != "None" and idx not in patterns:
+            n = 2
+            while f"{name}${n}" in seen_args:
+                n += 1
+            name = f"{name}${n}"
+        seen_args.add(name)
         if idx == rest_idx:
             name = "..." + name
         elif idx in defaults:

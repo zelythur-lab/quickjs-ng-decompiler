@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.15.0
+
+- Assignment destructuring, duplicate parameter renaming,
+  switch break/return stability.
+
 ## 1.14.0
 
 - Official corpus baseline rises 100/123 -> 102/123.
