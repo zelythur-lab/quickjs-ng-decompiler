@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0
+
+- Official corpus baseline rises 60/123 -> 71/123.
+- Shadowed block locals are renamed (`x$2`) instead of flattened
+  into redeclarations or const reassignments.
+
 ## 1.4.0
 
 - Official corpus baseline rises 40/123 -> 60/123.

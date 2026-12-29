@@ -90,6 +90,7 @@ class _Frame:
     local_declared: set = field(default_factory=set)
     skip_drops: int = 0
     skip_indices: set = field(default_factory=set)
+    loc_rename: dict = field(default_factory=dict)
 
     def pop(self) -> Expr:
         return self.stack.pop() if self.stack else Expr("/* stack underflow */")
@@ -104,6 +105,8 @@ class _Frame:
         return f"arg{idx}"
 
     def loc_name(self, idx: int) -> str:
+        if idx in self.loc_rename:
+            return self.loc_rename[idx]
         vd_idx = self.func.arg_count + idx
         if vd_idx < len(self.func.vardefs):
             return str(self.func.vardefs[vd_idx].name)
@@ -859,6 +862,22 @@ def _mark_param_prologue(frame, func, resolve_atom):
 def _function_source(func: Function, resolve_atom, indent: int,
                      exports=None, declared=None) -> list[str]:
     frame = _Frame(func, resolve_atom)
+    seen = {str(func.vardefs[i].name) for i in range(
+        min(func.arg_count, len(func.vardefs)))}
+    seen |= {str(cv.name) for cv in func.closure_vars}
+    for idx in range(func.var_count):
+        vd_idx = func.arg_count + idx
+        if vd_idx >= len(func.vardefs):
+            break
+        name = str(func.vardefs[vd_idx].name)
+        if name in seen and not name.startswith("<"):
+            n = 2
+            while f"{name}${n}" in seen:
+                n += 1
+            frame.loc_rename[idx] = f"{name}${n}"
+            seen.add(frame.loc_rename[idx])
+        else:
+            seen.add(name)
     for name, kind in (declared or {}).items():
         frame.declared[name] = kind
     for name in exports or []:
@@ -1388,10 +1407,11 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         frame.local_declared.add(target)
         frame.statements.append(f"var {target} = {value.text};")
         return
-    if name.startswith("put_loc") and target not in frame.local_declared:
-        # first store to a local is its declaration in practice
+    if name.startswith("put_loc") and ("loc", ops[0]) not in frame.local_declared:
+        # first store to a local is its declaration in practice;
+        # same name in a later block is a different local slot
         kind = "const" if frame.loc_is_const(ops[0]) else "let"
-        frame.local_declared.add(target)
+        frame.local_declared.add(("loc", ops[0]))
         # function declarations arrive via define_func, not put_loc
         if not value.text.startswith("function "):
             frame.statements.append(f"{kind} {target} = {value.text};")
