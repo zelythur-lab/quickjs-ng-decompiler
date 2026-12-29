@@ -1320,7 +1320,8 @@ def _exec_one(frame, instructions, i, indent, statements):
         frame.stack.append(Expr(f"{obj.wrap(18)}.length", 18))
     elif name == "put_field":
         value, obj = frame.pop(), frame.pop()
-        frame.statements.append(f"{obj.wrap(18)}.{ops[0]} = {value.text};")
+        if value.text != f"{obj.text}.{ops[0]}":
+            frame.statements.append(f"{obj.wrap(18)}.{ops[0]} = {value.text};")
     elif name == "put_array_el":
         value, index, obj = frame.pop(), frame.pop(), frame.pop()
         frame.statements.append(
@@ -1704,7 +1705,9 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
                 _refresh_class_text(frame, expr)
                 break
         return
-    if target in ("this", "arguments") or target == value.text or target.startswith(("<", "#")) or "." in target:
+    if target in ("this", "arguments") or target == value.text:
+        return
+    if target.startswith(("<", "#")) or "." in target:
         return
     if value.text.startswith("function ") and name.startswith("put_var_ref"):
         frame.statements.append(value.text)
