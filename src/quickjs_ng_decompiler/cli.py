@@ -31,12 +31,16 @@ def main(argv=None) -> int:
         f"{len(parsed.atoms)} custom atoms, "
         f"checksum {'ok' if parsed.checksum_ok else 'MISMATCH'}"
     )
-    reader = Reader(data)
-    reader.atoms = parsed.atoms
-    if args.decompile:
-        print(decompile(parsed.root, reader.resolve_atom_index))
-    else:
-        print(format_root(parsed.root, reader.resolve_atom_index))
+    for root, atoms in parsed.roots:
+        reader = Reader(data)
+        reader.atoms = atoms
+        if len(parsed.roots) > 1:
+            name = getattr(root, "name", None)
+            print(f"// module: {name}")
+        if args.decompile:
+            print(decompile(root, reader.resolve_atom_index))
+        else:
+            print(format_root(root, reader.resolve_atom_index))
     return 0
 
 

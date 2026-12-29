@@ -186,8 +186,9 @@ def _process(frame, instructions, lo, hi, indent, loops):
                             loops + [{"head": instructions[i + 2].offset,
                                       "end": -1, "continue": -1}])
             kind = "const"
-            vd_idx = frame.func.arg_count + put_ins.operands[0]
-            if vd_idx < len(frame.func.vardefs) and \
+            vd_idx = frame.func.arg_count + (put_ins.operands[0]
+                                             if put_ins.operands else -1)
+            if 0 <= vd_idx < len(frame.func.vardefs) and \
                     not frame.func.vardefs[vd_idx].is_const:
                 kind = "let"
             op = "of" if ins.name == "for_of_start" else "in"
@@ -977,6 +978,30 @@ def _exec_one(frame, instructions, i, indent, statements):
         ctor = frame.pop()
         frame.stack.append(Expr(
             f"new {ctor.wrap(18)}({', '.join(a.text for a in args)})", 18))
+    elif name == "is_null":
+        frame.stack.append(Expr(f"{frame.pop().text} === null", 9))
+    elif name == "delete":
+        key, obj = frame.pop(), frame.pop()
+        frame.stack.append(Expr(f"delete {obj.text}[{key.text}]", 14))
+    elif name == "delete_var":
+        frame.stack.append(Expr(f"delete {ops[0]}", 14))
+    elif name in ("tail_call", "tail_call_method"):
+        # stack: func, [this], args...; behaves as return func(args)
+        argc = ops[0] if ops else 0
+        args = [frame.pop() for _ in range(argc)][::-1]
+        if name == "tail_call_method":
+            this = frame.pop()
+            func = frame.pop()
+            call = f"{this.text}.{func.text.split('.')[-1]}({', '.join(a.text for a in args)})"
+        else:
+            func = frame.pop()
+            call = f"{func.text}({', '.join(a.text for a in args)})"
+        statements.append(f"return {call};")
+    elif name == "special_object":
+        special = {0: "arguments", 1: "arguments",
+                   3: "new.target", 6: "import.meta"}.get(
+                       ops[0] if ops else -1, "/* special_object */")
+        frame.stack.append(Expr(special))
     elif name == "to_propkey":
         if frame.stack:
             frame.stack[-1].template = True
@@ -1144,7 +1169,7 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         if value.text != "undefined":
             frame.statements.append(f"{value.text};")
         return
-    if target == "this" or target.startswith("<"):
+    if target in ("this", "arguments") or target.startswith("<"):
         return
     if value.text.startswith("function ") and name.startswith("put_var_ref"):
         frame.statements.append(value.text)

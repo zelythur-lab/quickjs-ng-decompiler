@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0
+
+- Multi-module bytecode support: qjsc writes imported modules as
+  concatenated objects; all of them are parsed and decompiled.
+- `tools/official_corpus.py`: round-trip check against the QuickJS-NG
+  official test suite. Current baseline 25/123.
+- Recovery fixes found by the corpus: `arguments`/`new.target`/
+  `import.meta` (special_object), `is_null`, `delete`, tail calls,
+  and a crash on for-of with non-local targets.
+
 ## 1.1.0
 
 - Arrow function recovery (via the has_prototype flag; fixes `this`

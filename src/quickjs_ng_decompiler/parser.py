@@ -110,6 +110,7 @@ class BytecodeFile:
     checksum_ok: bool
     atoms: list
     root: object
+    roots: list = field(default_factory=list)  # [(root, atoms), ...]
 
 
 def bc_checksum(data: bytes) -> int:
@@ -353,20 +354,18 @@ class _Undefined:
 _UNDEFINED = _Undefined()
 
 
-def parse(data: bytes) -> BytecodeFile:
-    if len(data) < 5:
+def _parse_one(data: bytes, offset: int):
+    if len(data) - offset < 5:
         raise ParseError("file too short to be QuickJS-NG bytecode")
-    version = data[0]
+    version = data[offset]
     if version != BC_VERSION:
         raise ParseError(
             f"unsupported bytecode version {version} (expected {BC_VERSION}); "
             "this may be original QuickJS or a different QuickJS-NG release"
         )
-    stored_checksum = struct.unpack_from("<I", data, 1)[0]
-    checksum_ok = stored_checksum == bc_checksum(data[5:])
-
+    stored_checksum = struct.unpack_from("<I", data, offset + 1)[0]
     reader = Reader(data)
-    reader.pos = 5
+    reader.pos = offset + 5
     for _ in range(reader.leb128()):
         type_byte = reader.u8()
         if type_byte & 0x80:  # constant atom reference
@@ -380,11 +379,23 @@ def parse(data: bytes) -> BytecodeFile:
             )
         else:
             reader.atoms.append(reader.string())
-
     root = reader.value()
-    if reader.remaining():
-        raise ParseError(
-            f"{reader.remaining()} trailing bytes after root value "
-            f"at {reader.pos:#x}"
-        )
-    return BytecodeFile(version, checksum_ok, reader.atoms, root)
+    checksum_ok = stored_checksum == bc_checksum(data[offset + 5:reader.pos])
+    return version, checksum_ok, reader.atoms, root, reader.pos
+
+
+def parse(data: bytes) -> BytecodeFile:
+    """Parse one bytecode object, or several concatenated ones.
+
+    qjsc -b writes imported modules as separate objects back to back;
+    the last one is the entry module.
+    """
+    roots = []
+    offset = 0
+    version = checksum_ok = None
+    while offset < len(data):
+        version, ok, atoms, root, offset = _parse_one(data, offset)
+        checksum_ok = ok if checksum_ok is None else checksum_ok and ok
+        roots.append((root, atoms))
+    root, atoms = roots[-1]
+    return BytecodeFile(version, checksum_ok, atoms, root, roots)

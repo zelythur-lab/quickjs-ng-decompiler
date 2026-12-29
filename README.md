@@ -81,6 +81,18 @@ QJSC=/path/to/qjsc python3 tools/roundtrip.py
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
+Against the QuickJS-NG official test suite (`tests/*.js`, 127 files),
+the current round-trip pass rate is **25/123** (4 files qjsc itself
+cannot compile standalone). Run it with:
+
+```sh
+QJSC=/path/to/qjsc QJS_TESTS=/path/to/quickjs/tests \
+    python3 tools/official_corpus.py
+```
+
+Multi-module bytecode (qjsc writes imported modules as concatenated
+objects) is supported.
+
 ## How it works
 
 1. **Parse** the serialized format (`JS_WriteObject` output): atom table,
