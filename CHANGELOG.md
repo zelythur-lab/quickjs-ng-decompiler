@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.12.0
+
+- Official corpus baseline rises 95/123 -> 97/123.
+- String-named imports, negative literal exponent precedence,
+  spread object statements.
+
 ## 1.11.0
 
 - Official corpus baseline rises 93/123 -> 95/123.

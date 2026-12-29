@@ -1026,7 +1026,7 @@ def _exec_one(frame, instructions, i, indent, statements):
     elif name == "push_minus1":
         frame.stack.append(Expr("-1", prec=15))
     elif name in ("push_i8", "push_i16", "push_i32"):
-        frame.stack.append(Expr(str(ops[0])))
+        frame.stack.append(Expr(str(ops[0]), 14 if ops[0] < 0 else 20))
     elif name in ("push_const", "push_const8", "fclosure", "fclosure8"):
         const = func.cpool[ops[0]] if ops[0] < len(func.cpool) else None
         if isinstance(const, Function):
@@ -1198,7 +1198,10 @@ def _exec_one(frame, instructions, i, indent, statements):
     elif name == "return_undef":
         if frame.stack and frame.stack[-1].text not in (
                 "undefined", "/* stack underflow */"):
-            frame.statements.append(f"{frame.pop().text};")
+            text = frame.pop().text
+            if text.startswith("{"):
+                text = f"({text})"
+            frame.statements.append(f"{text};")
         if func.name != "<eval>":
             frame.statements.append("return;")
     elif name == "await":
@@ -1622,8 +1625,10 @@ def decompile(root, resolve_atom) -> str:
             elif str(import_name) == "default":
                 lines.append(f"import {local} from {source};")
             elif local != str(import_name):
+                imported = (str(import_name) if IDENT.match(str(import_name))
+                            else json.dumps(str(import_name)))
                 lines.append(
-                    f"import {{ {import_name} as {local} }} from {source};")
+                    f"import {{ {imported} as {local} }} from {source};")
             else:
                 lines.append(f"import {{ {import_name} }} from {source};")
         exported_names = [str(e[-1]) for e in root.exports]
