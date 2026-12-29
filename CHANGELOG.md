@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.0
+
+- Official corpus baseline rises 90/123 -> 93/123.
+- Duplicate block function declarations suppressed.
+
 ## 1.9.0
 
 - Official corpus baseline rises 84/123 -> 90/123.

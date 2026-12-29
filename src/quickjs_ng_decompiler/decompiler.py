@@ -992,12 +992,20 @@ def _exec_one(frame, instructions, i, indent, statements):
         value = frame.pop()
         target = _put_target(frame, nxt)
         if target is not None:
+            if value.func is not None:
+                key = (str(value.func.name), value.func.bytecode)
+                if key in frame.emitted_funcs and target == str(value.func.name):
+                    return i + 3
+                frame.emitted_funcs.add(key)
             frame.statements.append(f"{target} = {value.text};")
             return i + 3
     if name == "dup" and nxt is not None and nxt.name.startswith("put_"):
         target = _put_target(frame, nxt)
         if target is not None and not target.startswith("<"):
             value = frame.pop()
+            if value.func is not None:
+                frame.emitted_funcs.add(
+                    (str(value.func.name), value.func.bytecode))
             frame.stack.append(Expr(f"{target} = {value.text}", 2))
             return i + 2
 
@@ -1110,8 +1118,9 @@ def _exec_one(frame, instructions, i, indent, statements):
         frame.declared[str(ops[0])] = kind
     elif name == "define_func":
         value = frame.pop()
-        if id(value.func) not in frame.emitted_funcs:
-            frame.emitted_funcs.add(id(value.func))
+        key = (str(value.func.name), value.func.bytecode) if value.func else None
+        if key not in frame.emitted_funcs:
+            frame.emitted_funcs.add(key)
             frame.statements.append(value.text.rstrip(";"))
     elif name == "object":
         frame.stack.append(Expr("{}", props=[]))
@@ -1168,7 +1177,14 @@ def _exec_one(frame, instructions, i, indent, statements):
             frame.skip_drops -= 1
             return i + 1
         value = frame.pop()
-        if value.text not in ("/* prototype */", "/* index */"):
+        if value.func is not None and value.text.startswith(
+                ("function ", "async function")):
+            key = (str(value.func.name), value.func.bytecode)
+            if key in frame.emitted_funcs:
+                return i + 1
+            frame.emitted_funcs.add(key)
+            frame.statements.append(value.text)
+        elif value.text not in ("/* prototype */", "/* index */"):
             text = f"({value.text})" if value.text.startswith("{") else value.text
             frame.statements.append(f"{text};")
     elif name in ("return", "return_async"):
@@ -1528,7 +1544,7 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         frame.statements.append(f"var {target} = {value.text};")
         return
     if value.func is not None:
-        frame.emitted_funcs.add(id(value.func))
+        frame.emitted_funcs.add((str(value.func.name), value.func.bytecode))
     if name.startswith("put_loc") and ("loc", ops[0]) not in frame.local_declared:
         # first store to a local is its declaration in practice;
         # same name in a later block is a different local slot
