@@ -91,6 +91,8 @@ class _Frame:
     skip_drops: int = 0
     skip_indices: set = field(default_factory=set)
     loc_rename: dict = field(default_factory=dict)
+    var_ref_rename: dict = field(default_factory=dict)
+    emitted_funcs: set = field(default_factory=set)
 
     def pop(self) -> Expr:
         return self.stack.pop() if self.stack else Expr("/* stack underflow */")
@@ -117,6 +119,8 @@ class _Frame:
         return vd_idx < len(self.func.vardefs) and self.func.vardefs[vd_idx].is_const
 
     def var_ref_name(self, idx: int) -> str:
+        if idx in self.var_ref_rename:
+            return self.var_ref_rename[idx]
         if idx < len(self.func.closure_vars):
             return str(self.func.closure_vars[idx].name)
         return f"var_ref{idx}"
@@ -572,7 +576,9 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
     base = len(frame.stack)
     try_stmts = _process(frame, instructions, i + 1, nip_idx, indent, loops)
     if len(frame.stack) > base:
-        try_stmts.append(f"return {frame.pop().text};")
+        value = frame.pop()
+        if value.text != "/* stack underflow */":
+            try_stmts.append(f"return {value.text};")
     # finally subroutine?
     finally_target = None
     after_nip = nip_idx + 1
@@ -597,7 +603,9 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
                       if "unsupported: nip_catch" not in s
                       and "unsupported: gosub" not in s]
         if len(frame.stack) > base:
-            catch_body.append(f"return {frame.pop().text};")
+            value = frame.pop()
+            if value.text != "/* stack underflow */":
+                catch_body.append(f"return {value.text};")
         # finally body lives at the gosub target inside the guard
         for idx in range(guard_target, hi):
             if instructions[idx].name == "gosub":
@@ -864,7 +872,16 @@ def _function_source(func: Function, resolve_atom, indent: int,
     frame = _Frame(func, resolve_atom)
     seen = {str(func.vardefs[i].name) for i in range(
         min(func.arg_count, len(func.vardefs)))}
-    seen |= {str(cv.name) for cv in func.closure_vars}
+    for idx, cv in enumerate(func.closure_vars):
+        name = str(cv.name)
+        if name in seen and not name.startswith("<"):
+            n = 2
+            while f"{name}${n}" in seen:
+                n += 1
+            frame.var_ref_rename[idx] = f"{name}${n}"
+            seen.add(frame.var_ref_rename[idx])
+        else:
+            seen.add(name)
     for idx in range(func.var_count):
         vd_idx = func.arg_count + idx
         if vd_idx >= len(func.vardefs):
@@ -886,6 +903,8 @@ def _function_source(func: Function, resolve_atom, indent: int,
     instructions = disassemble(func, resolve_atom)
     statements = _process(frame, instructions, 0, len(instructions),
                           indent, [])
+    if statements and statements[-1] == "return;":
+        statements.pop()
     pad = "  " * indent
     return [pad + stmt for stmt in statements]
 
@@ -1021,7 +1040,9 @@ def _exec_one(frame, instructions, i, indent, statements):
         frame.declared[str(ops[0])] = kind
     elif name == "define_func":
         value = frame.pop()
-        frame.statements.append(value.text.rstrip(";"))
+        if id(value.func) not in frame.emitted_funcs:
+            frame.emitted_funcs.add(id(value.func))
+            frame.statements.append(value.text.rstrip(";"))
     elif name == "object":
         frame.stack.append(Expr("{}", props=[]))
     elif name == "define_field":
@@ -1078,7 +1099,8 @@ def _exec_one(frame, instructions, i, indent, statements):
             return i + 1
         value = frame.pop()
         if value.text not in ("/* prototype */", "/* index */"):
-            frame.statements.append(f"{value.text};")
+            text = f"({value.text})" if value.text.startswith("{") else value.text
+            frame.statements.append(f"{text};")
     elif name in ("return", "return_async"):
         value = frame.pop()
         if func.name != "<eval>" and value.text != "undefined":
@@ -1384,7 +1406,7 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         if value.text != "undefined":
             frame.statements.append(f"{value.text};")
         return
-    if target in ("this", "arguments") or target.startswith(("<", "#")):
+    if target in ("this", "arguments") or target.startswith(("<", "#")) or "." in target:
         return
     if value.text.startswith("function ") and name.startswith("put_var_ref"):
         frame.statements.append(value.text)
@@ -1407,6 +1429,8 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         frame.local_declared.add(target)
         frame.statements.append(f"var {target} = {value.text};")
         return
+    if value.func is not None:
+        frame.emitted_funcs.add(id(value.func))
     if name.startswith("put_loc") and ("loc", ops[0]) not in frame.local_declared:
         # first store to a local is its declaration in practice;
         # same name in a later block is a different local slot
@@ -1443,7 +1467,10 @@ def _function_expr(func: Function, resolve_atom, indent: int) -> str:
         stripped = [b.strip() for b in body]
         if len(stripped) == 1 and stripped[0].startswith("return ") \
                 and stripped[0].endswith(";"):
-            return f"{prefix}{params} => {stripped[0][7:-1]}"
+            expr = stripped[0][7:-1]
+            if expr.startswith("{"):
+                expr = f"({expr})"
+            return f"{prefix}{params} => {expr}"
         if not body:
             return f"{prefix}{params} => {{}}"
         return (
@@ -1489,7 +1516,14 @@ def decompile(root, resolve_atom) -> str:
         lines.extend(_function_source(root.func, resolve_atom, 0,
                                       exports=exported_names,
                                       declared=declared))
-        exported = [str(e[-1]) for e in root.exports]
+        exported = []
+        for entry in root.exports:
+            name = str(entry[-1])
+            if IDENT.match(name):
+                exported.append(name)
+            elif entry[0] == "local" and entry[1] < len(root.func.closure_vars):
+                local = str(root.func.closure_vars[entry[1]].name)
+                exported.append(f'{local} as {json.dumps(name)}')
         if exported:
             lines.append(f"export {{ {', '.join(exported)} }};")
         return "\n".join(lines)

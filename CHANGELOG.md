@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0
+
+- Official corpus baseline rises 71/123 -> 82/123.
+- Closure-variable renaming for shadowed module blocks, duplicate
+  function declaration suppression, empty-body return trimming,
+  object-literal arrow returns, string-named exports.
+
 ## 1.5.0
 
 - Official corpus baseline rises 60/123 -> 71/123.
