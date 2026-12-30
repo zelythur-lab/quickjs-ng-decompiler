@@ -689,7 +689,10 @@ def _process(frame, instructions, lo, hi, indent, loops):
         # the finally clause when the generator is closed at the yield)
         if ins.name == "yield":
             value = frame.pop()
-            if value.text.startswith("await await "):
+            # async generator: expr; await; yield -- the await is
+            # compiler-inserted (yielded value is awaited first);
+            # a source-level `yield await x` has a second await
+            if value.text.startswith("await "):
                 value = Expr(value.text[6:])
             i += 1
             guard_end = None
@@ -713,8 +716,10 @@ def _process(frame, instructions, lo, hi, indent, loops):
                 frame.stack.append(Expr(f"yield {value.text}", 2))
             continue
 
-        # yield*: src; for_of_start; drop; ... iterator_next loop
-        if ins.name == "for_of_start" and i + 3 < hi and \
+        # yield*: src; for_of_start/for_await_of_start; drop; ...
+        # iterator_next loop (async form awaits each next() result)
+        if ins.name in ("for_of_start", "for_await_of_start") \
+                and i + 3 < hi and \
                 instructions[i + 1].name == "drop" and \
                 any(instructions[k].name in ("yield_star", "async_yield_star")
                     for k in range(i, min(hi, i + 12))):
@@ -1102,6 +1107,11 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
             # path only, it does not end the try body
             if idx >= 2 and instructions[idx - 2].name == "yield" and \
                     instructions[idx - 1].name.startswith("if_false"):
+                continue
+            # async generator form: yield; if_false L; await; nip_catch
+            if idx >= 3 and instructions[idx - 3].name == "yield" and \
+                    instructions[idx - 2].name.startswith("if_false") and \
+                    instructions[idx - 1].name == "await":
                 continue
             if depth == 0:
                 nip_idx = idx
