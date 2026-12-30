@@ -191,6 +191,18 @@ class _Frame:
         vd_idx = self.func.arg_count + idx
         return vd_idx < len(self.func.vardefs) and self.func.vardefs[vd_idx].is_const
 
+    def loc_kind(self, idx: int) -> str:
+        # var locals are not lexical: emitting let for them changes
+        # the recompiled shape (var gets add_loc/inc_loc, let gets
+        # checked accesses) and loses hoisting out of blocks
+        vd_idx = self.func.arg_count + idx
+        if vd_idx < len(self.func.vardefs):
+            vd = self.func.vardefs[vd_idx]
+            if vd.is_const:
+                return "const"
+            return "let" if vd.is_lexical else "var"
+        return "let"
+
     def var_ref_name(self, idx: int) -> str:
         if idx in self.var_ref_rename:
             return self.var_ref_rename[idx]
@@ -363,12 +375,8 @@ def _process(frame, instructions, lo, hi, indent, loops):
                             loops + [{"head": instructions[i + 2].offset,
                                       "end": -1, "continue": -1}])
             kind = using_kind or "const"
-            vd_idx = frame.func.arg_count + (put_ins.operands[0]
-                                             if put_ins.operands else -1)
-            if using_kind is None and \
-                    0 <= vd_idx < len(frame.func.vardefs) and \
-                    not frame.func.vardefs[vd_idx].is_const:
-                kind = "let"
+            if using_kind is None and put_ins.operands:
+                kind = frame.loc_kind(put_ins.operands[0])
             op = "of" if ins.name != "for_in_start" else "in"
             await_kw = "await " if ins.name == "for_await_of_start" else ""
             if member_target:
@@ -407,6 +415,16 @@ def _process(frame, instructions, lo, hi, indent, loops):
             src_idx = by_offset.get(ins.operands[0], hi)
             names = []
             j = i + 3
+            if j < hi and instructions[j].name == "object":
+                # rest element: excluded-keys object built first:
+                # object; (null; define_field 'x')*; swap; <fields>;
+                # object; copy_data_properties; put rest
+                j += 1
+                while j + 1 < hi and instructions[j].name == "null" and \
+                        instructions[j + 1].name == "define_field":
+                    j += 2
+                if j < hi and instructions[j].name == "swap":
+                    j += 1
             while j + 2 < hi and instructions[j].name == "dup" and \
                     instructions[j + 1].name.startswith("get_field"):
                 field = str(instructions[j + 1].operands[0])
@@ -414,17 +432,43 @@ def _process(frame, instructions, lo, hi, indent, loops):
                 names.append(field if field == target
                              else f"{field}: {target}")
                 j += 3
+            if j + 2 < hi and instructions[j].name == "object" and \
+                    instructions[j + 1].name == "copy_data_properties":
+                target = _put_target(frame, instructions[j + 2])
+                if target:
+                    names.append(f"...{target}")
+                    j += 3
             if names and src_idx < hi:
                 src_hi = src_idx
                 while src_hi < hi and not instructions[src_hi].name.startswith("goto"):
                     src_hi += 1
                 _process(frame, instructions, src_idx, src_hi, indent, loops)
                 src = frame.pop()
-                statements.append(
-                    f"({{{', '.join(names)}}} = {src.text});")
-                i = src_hi + 1
-                if i < hi and instructions[i].name == "drop":
-                    i += 1  # assignment result discarded
+                expr = f"({{{', '.join(names)}}} = {src.text})"
+                # continuation after the pattern body (past its drops)
+                # is a goto to the code after the source block, or a
+                # return of the assignment result still on the stack
+                k = j
+                while k < hi and instructions[k].name == "drop":
+                    k += 1
+                if k < hi and instructions[k].name.startswith("goto"):
+                    frame.stack.append(Expr(expr, 2))
+                    i = by_offset.get(instructions[k].operands[0], hi)
+                elif k < hi and instructions[k].name in (
+                        "return", "return_async", "return_undef"):
+                    # emit here: linear flow after the return would
+                    # fall into the source block that follows it
+                    if instructions[k].name == "return_undef":
+                        statements.append(expr + ";")
+                        statements.append("return;")
+                    else:
+                        statements.append(f"return {expr};")
+                    i = src_hi + 1
+                else:
+                    statements.append(expr + ";")
+                    i = src_hi + 1
+                    if i < hi and instructions[i].name == "drop":
+                        i += 1  # assignment result discarded
                 continue
         if ins.name.startswith("goto") and i + 2 < hi and \
                 instructions[i + 1].name == "dup" and \
@@ -438,10 +482,26 @@ def _process(frame, instructions, lo, hi, indent, loops):
                     src_hi += 1
                 _process(frame, instructions, src_idx, src_hi, indent, loops)
                 src = frame.pop()
-                statements.append(f"[{', '.join(names)}] = {src.text};")
-                i = src_hi + 1
-                if i < hi and instructions[i].name == "drop":
-                    i += 1  # assignment result discarded
+                expr = f"[{', '.join(names)}] = {src.text}"
+                k = j + 1  # past iterator_close
+                while k < hi and instructions[k].name == "drop":
+                    k += 1
+                if k < hi and instructions[k].name.startswith("goto"):
+                    frame.stack.append(Expr(expr, 2))
+                    i = by_offset.get(instructions[k].operands[0], hi)
+                elif k < hi and instructions[k].name in (
+                        "return", "return_async", "return_undef"):
+                    if instructions[k].name == "return_undef":
+                        statements.append(expr + ";")
+                        statements.append("return;")
+                    else:
+                        statements.append(f"return {expr};")
+                    i = src_hi + 1
+                else:
+                    statements.append(expr + ";")
+                    i = src_hi + 1
+                    if i < hi and instructions[i].name == "drop":
+                        i += 1  # assignment result discarded
                 continue
 
         # assignment destructuring: src; for_of_start; for_of_next; drop;
@@ -550,29 +610,31 @@ def _process(frame, instructions, lo, hi, indent, loops):
                              statements, by_offset)
             continue
 
-        # yield: expr; yield; if_false L; return_async; L: drop|put...
+        # yield: expr; yield; if_false L; [await;] [nip_catch; gosub F;]
+        # return_async; L: drop|put...  (the nip_catch/gosub pair runs
+        # the finally clause when the generator is closed at the yield)
         if ins.name == "yield":
             value = frame.pop()
             if value.text.startswith("await await "):
                 value = Expr(value.text[6:])
             i += 1
-            if i + 3 < hi and instructions[i].name.startswith("if_false") \
-                    and instructions[i + 1].name == "await" \
-                    and instructions[i + 2].name == "return_async":
-                if instructions[i + 3].name == "drop":
+            guard_end = None
+            if i < hi and instructions[i].name.startswith("if_false"):
+                k = i + 1
+                while k < hi and instructions[k].name in (
+                        "await", "nip_catch", "gosub"):
+                    k += 1
+                if k < hi and instructions[k].name == "return_async":
+                    guard_end = by_offset.get(
+                        instructions[i].operands[0], hi)
+            if guard_end is not None:
+                if guard_end < hi and \
+                        instructions[guard_end].name == "drop":
                     statements.append(f"yield {value.text};")
-                    i += 4
+                    i = guard_end + 1
                 else:
                     frame.stack.append(Expr(f"yield {value.text}", 2))
-                    i += 3
-            elif i + 2 < hi and instructions[i].name.startswith("if_false") \
-                    and instructions[i + 1].name == "return_async":
-                if instructions[i + 2].name == "drop":
-                    statements.append(f"yield {value.text};")
-                    i += 3
-                else:
-                    frame.stack.append(Expr(f"yield {value.text}", 2))
-                    i += 2
+                    i = guard_end
             else:
                 frame.stack.append(Expr(f"yield {value.text}", 2))
             continue
@@ -584,24 +646,36 @@ def _process(frame, instructions, lo, hi, indent, loops):
                     for k in range(i, min(hi, i + 12))):
             src = frame.pop()
             yield_star_text = f"yield* {src.text}"
-            # skip to the done-exit: get_field value; nip*3; drop
-            j = i
-            while j + 4 < hi:
-                if instructions[j].name == "get_field" and \
-                        str(instructions[j].operands[0]) == "value" and \
-                        instructions[j + 1].name == "nip" and \
-                        instructions[j + 2].name == "nip" and \
-                        instructions[j + 3].name == "nip" and \
-                        j + 4 < hi and instructions[j + 4].name == "drop":
-                    j += 4
-                    if j < hi and instructions[j].name == "drop":
-                        j += 1
+            # done-exit is the if_true target after iterator_next:
+            # Ldone: get_field value; nip*3; <drop|put|return...>
+            # (a get_field value;nip*3 also occurs on the inner
+            # return path, so anchor on the jump, not the sequence)
+            j = None
+            for k in range(i + 2, min(hi, i + 12)):
+                if instructions[k].name.startswith("if_true"):
+                    cand = by_offset.get(instructions[k].operands[0], hi)
+                    if cand + 3 < hi and \
+                            instructions[cand].name == "get_field" and \
+                            str(instructions[cand].operands[0]) == "value" and \
+                            instructions[cand + 1].name == "nip" and \
+                            instructions[cand + 2].name == "nip" and \
+                            instructions[cand + 3].name == "nip":
+                        j = cand + 4
                     break
-                j += 1
-            if j < hi and instructions[j].name in ("return_undef", "drop"):
-                statements.append(yield_star_text + ";")
-            else:
-                frame.stack.append(Expr(yield_star_text, 2))
+            if j is None:
+                # fallback: first get_field value; nip*3; drop
+                j = i
+                while j + 4 < hi:
+                    if instructions[j].name == "get_field" and \
+                            str(instructions[j].operands[0]) == "value" and \
+                            instructions[j + 1].name == "nip" and \
+                            instructions[j + 2].name == "nip" and \
+                            instructions[j + 3].name == "nip" and \
+                            instructions[j + 4].name == "drop":
+                        j += 4
+                        break
+                    j += 1
+            frame.stack.append(Expr(yield_star_text, 2))
             i = j
             continue
 
@@ -858,6 +932,13 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         if instructions[idx].name == "catch":
             depth += 1
         elif instructions[idx].name == "nip_catch":
+            # yield guard inside the body: yield; if_false L;
+            # nip_catch; gosub F; return_async; L: ... -- that
+            # nip_catch closes the catch for the generator-close
+            # path only, it does not end the try body
+            if idx >= 2 and instructions[idx - 2].name == "yield" and \
+                    instructions[idx - 1].name.startswith("if_false"):
+                continue
             if depth == 0:
                 nip_idx = idx
                 break
@@ -2121,9 +2202,16 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
     if name.startswith("put_loc") and ("loc", ops[0]) not in frame.local_declared:
         # first store to a local is its declaration in practice;
         # same name in a later block is a different local slot
-        kind = "const" if frame.loc_is_const(ops[0]) else "let"
+        kind = frame.loc_kind(ops[0])
         frame.local_declared.add(("loc", ops[0]))
-        # function declarations arrive via define_func, not put_loc
+        if kind == "var" and value.func is not None and \
+                str(value.func.name) == target and value.text.startswith(
+                    ("function ", "function* ", "async function")):
+            # a function declaration stored into its var-like local;
+            # "var gen = function* gen() {}" recompiles to a different
+            # shape than the declaration it came from
+            frame.statements.append(value.text.rstrip(";"))
+            return
         if not value.text.startswith("function "):
             frame.statements.append(f"{kind} {target} = {value.text};")
             return
