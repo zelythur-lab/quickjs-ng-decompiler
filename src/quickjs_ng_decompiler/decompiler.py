@@ -444,9 +444,26 @@ def _process(frame, instructions, lo, hi, indent, loops):
                 frame.local_declared.add(
                     ("loc", instructions[i + 4].operands[0]))
                 body_lo = i + 5
+            # break jumps to the iterator-close entry, just past the
+            # done-value drop after the next/if_false sequence:
+            #   for-of:  for_of_next; if_false Lbody; drop; iterator_close
+            #   for-in:  for_in_next; if_false Lbody; drop; drop
+            #   await:   dup3; drop; call_method; await;
+            #            iterator_get_value_done; if_false Lbody; drop;
+            #            drop; drop; dup; is_undefined; if_true Lend; ...
+            # continue jumps to the next sequence itself.
+            end_offset = -1
+            for k in range(next_idx, min(next_idx + 8, hi)):
+                if instructions[k].name.startswith("if_false"):
+                    if k + 2 < hi and instructions[k + 1].name == "drop":
+                        end_offset = instructions[k + 2].offset
+                    break
             body = _process(frame, instructions, body_lo, next_idx, indent,
                             loops + [{"head": instructions[i + 2].offset,
-                                      "end": -1, "continue": -1}])
+                                      "end": end_offset,
+                                      "continue":
+                                          instructions[next_idx].offset
+                                          if next_idx < hi else -1}])
             kind = using_kind or "const"
             if using_kind is None and member_target is None and \
                     put_ins.operands and \
@@ -473,7 +490,11 @@ def _process(frame, instructions, lo, hi, indent, loops):
                 if j + 2 < hi and instructions[j].name == "dup" and \
                         instructions[j + 1].name == "is_undefined" and \
                         instructions[j + 2].name.startswith("if_true"):
+                    # close sequence ends at a drop of the iterator
+                    # itself; consume it too or it underflows
                     j = by_offset.get(instructions[j + 2].operands[0], hi)
+                    if j < hi and instructions[j].name == "drop":
+                        j += 1
             else:
                 while j < hi and instructions[j].name in (
                         "for_of_next", "for_in_next", "drop", "iterator_close") \
