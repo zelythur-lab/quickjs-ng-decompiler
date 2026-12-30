@@ -730,26 +730,38 @@ def _process(frame, instructions, lo, hi, indent, loops):
 
 def _process_switch(frame, instructions, i, hi, indent, loops,
                     statements, by_offset):
-    """dup; case; strict_eq; if_false/if_true ...; body; goto end; ..."""
+    """dup; case; strict_eq; if_false/if_true ...; body; goto end; ...
+
+    Two passes: first collect the case segments and locate the switch
+    end, then process bodies.  A switch at the end of a function has
+    no subject drop: break compiles to return_undef and the end is a
+    bare return_undef, which a conditional inside a case body may
+    jump to directly (that jump is a break, not an else branch).
+    """
     subject = frame.stack[-1] if frame.stack else Expr("/* switch */")
-    cases = []  # (values list or None for default, body statements)
-    end_idx = None
+    base_stack = list(frame.stack)
+    # segment: [value ranges or None for default, body_lo, body_hi,
+    #           trailing goto target offset or None]
+    segments = []
+    end_idx = None      # confirmed switch end (subject drop / return)
+    end_offset = None
+    resume = None
+    last_jump_offset = None
     p = i
     while p < hi:
         ins = instructions[p]
         if ins.name == "dup":
-            values = []
+            ranges = []
             body_lo = None
+            next_p = None
             q = p
             while q < hi and instructions[q].name == "dup":
-                # case expression between dup and strict_eq
                 eq_idx = q + 1
                 while eq_idx < hi and instructions[eq_idx].name != "strict_eq":
                     eq_idx += 1
                 if eq_idx + 1 >= hi:
                     return None
-                _process(frame, instructions, q + 1, eq_idx, indent, loops)
-                values.append(frame.pop().text)
+                ranges.append((q + 1, eq_idx))
                 jump = instructions[eq_idx + 1]
                 if jump.name.startswith("if_true"):
                     body_lo = by_offset.get(jump.operands[0], hi)
@@ -758,55 +770,111 @@ def _process_switch(frame, instructions, i, hi, indent, loops,
                 if jump.name.startswith("if_false"):
                     body_lo = eq_idx + 2
                     next_p = by_offset.get(jump.operands[0], hi)
+                    last_jump_offset = jump.operands[0]
                     break
                 return None
-            else:
+            if next_p is None:
                 return None
-            # body runs to next_p, minus a trailing goto to the switch end
             body_hi = next_p
-            if body_hi > body_lo and instructions[body_hi - 1].name.startswith("goto"):
-                end_idx = by_offset.get(instructions[body_hi - 1].operands[0], hi)
+            trailing_goto = None
+            if body_hi > body_lo and \
+                    instructions[body_hi - 1].name.startswith("goto"):
+                trailing_goto = instructions[body_hi - 1].operands[0]
+                cand = by_offset.get(trailing_goto)
+                if cand is not None and cand >= next_p and (
+                        cand >= hi or instructions[cand].name in
+                        ("drop", "return_undef")):
+                    end_idx, end_offset = cand, trailing_goto
                 body_hi -= 1
-            body = _process(frame, instructions, body_lo, body_hi, indent,
-                            loops + [{"head": -1, "end": -2, "continue": -1}])
-            body = [b for b in body if b.strip() != f"{subject.text};"]
-            if body and body[-1].strip() == "return;":
-                body.pop()
-            cases.append((values, body))
+            segments.append([ranges, body_lo, body_hi, trailing_goto])
             p = next_p
             if end_idx is not None and p >= end_idx:
                 break
             continue
         if ins.name == "drop":
-            end_idx = p
+            end_idx, end_offset, resume = p, ins.offset, p + 1
             break
-        # default body (or trailing code) until switch end
+        if ins.name == "return_undef" and segments:
+            # tail switch with no default (a default: return; compiles
+            # to the same shape and needs no default to round-trip)
+            end_idx, end_offset, resume = p, ins.offset, p
+            break
+        # default body until switch end
         body_hi = end_idx if end_idx is not None else hi
-        if p < body_hi:
-            body = _process(frame, instructions, p, body_hi, indent,
-                            loops + [{"head": -1, "end": -2, "continue": -1}])
-            if body:
-                cases.append((None, body))
+        trailing_goto = None
+        if body_hi > p and instructions[body_hi - 1].name.startswith("goto"):
+            trailing_goto = instructions[body_hi - 1].operands[0]
+            body_hi -= 1
+        if p < body_hi or trailing_goto is not None:
+            segments.append([None, p, body_hi, trailing_goto])
         p = body_hi
         break
-    if not cases:
+    if not segments:
         return None
+    if resume is None:
+        if end_idx is not None:
+            resume = end_idx + 1 if end_idx < len(instructions) and \
+                instructions[end_idx].name == "drop" else end_idx
+        else:
+            resume = hi
+            if segments[-1][0] is not None:
+                end_offset = last_jump_offset
+            elif hi < len(instructions):
+                end_offset = instructions[hi].offset
+    if end_offset is None and hi > i and \
+            instructions[hi - 1].name == "return_undef":
+        end_offset = instructions[hi - 1].offset
+    # break-as-return only when the switch end itself returns
+    tail_return = end_idx is not None and end_idx < len(instructions) and \
+        instructions[end_idx].name == "return_undef"
+    if end_idx is None and resume >= len(instructions):
+        tail_return = True
+    body_starts = {instructions[s[1]].offset for s in segments
+                   if s[1] < len(instructions)}
+    cases = []
+    for idx, (ranges, body_lo, body_hi, trailing_goto) in enumerate(segments):
+        values = None
+        if ranges is not None:
+            values = []
+            for lo, eq_idx in ranges:
+                frame.stack = list(base_stack)
+                _process(frame, instructions, lo, eq_idx, indent, loops)
+                values.append(frame.pop().text)
+        if tail_return and body_hi > body_lo and \
+                instructions[body_hi - 1].name == "return_undef":
+            body_hi -= 1
+        frame.stack = list(base_stack)
+        body = _process(frame, instructions, body_lo, body_hi, indent,
+                        loops + [{"head": -1, "end": -2, "continue": -1,
+                                  "switch_end": end_offset}])
+        body = [b for b in body if b.strip() != f"{subject.text};"]
+        if tail_return and body and body[-1].strip() == "return;":
+            body.pop()
+        add_break = True
+        if body and body[-1].strip().startswith(("return", "throw")):
+            add_break = False
+        elif trailing_goto is not None and trailing_goto in body_starts \
+                and trailing_goto != end_offset:
+            add_break = False  # fallthrough into the next case body
+        elif trailing_goto is None and idx + 1 < len(segments) and \
+                segments[idx + 1][0] is None and \
+                body_hi >= segments[idx + 1][1]:
+            add_break = False  # fallthrough into the default body
+        cases.append((values, body, add_break))
+    frame.stack = list(base_stack)
     frame.pop()  # subject
     statements.append(f"switch ({subject.text}) {{")
-    for values, body in cases:
+    for values, body, add_break in cases:
         if values is None:
             statements.append("  default:")
         else:
             for value in values:
                 statements.append(f"  case {value}:")
         statements.extend("    " + b for b in body)
-        if body and not body[-1].strip().startswith(("return", "throw")):
+        if add_break:
             statements.append("    break;")
     statements.append("}")
-    if end_idx is not None and end_idx < hi \
-            and instructions[end_idx].name == "drop":
-        return end_idx + 1
-    return end_idx if end_idx is not None else hi
+    return resume
 
 
 def _process_destructure(frame, instructions, i, hi, indent, loops,
@@ -1122,6 +1190,12 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
         statements.append(f"if ({text}) {action};")
         return i + 1
 
+    # conditional jump straight to the switch end is a break
+    if loops and target == loops[-1].get("switch_end"):
+        text = cond.text if not is_false_jump else _negate(cond)
+        statements.append(f"if ({text}) break;")
+        return i + 1
+
     # else branch? instruction right before target is goto past it
     else_end_idx = None
     if lo_is_goto(instructions, target_idx - 1, i):
@@ -1131,12 +1205,14 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
 
     base_stack = list(frame.stack)
     if else_end_idx is not None:
-        then_stmts = _process(frame, instructions, i + 1, target_idx - 1,
-                              indent, loops)
+        # clamp to this block: a jump past hi leaves the block, the
+        # code beyond hi belongs to an outer context
+        then_stmts = _process(frame, instructions, i + 1,
+                              min(target_idx - 1, hi), indent, loops)
         then_stack = list(frame.stack)
         frame.stack = list(base_stack)
-        else_stmts = _process(frame, instructions, target_idx, else_end_idx,
-                              indent, loops)
+        else_stmts = _process(frame, instructions, min(target_idx, hi),
+                              min(else_end_idx, hi), indent, loops)
         else_stack = list(frame.stack)
         # ternary: both branches leave exactly one value, no statements
         if (
@@ -1149,7 +1225,7 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
                 then_expr, else_expr = else_expr, then_expr
             frame.stack = base_stack + [Expr(
                 f"{cond.wrap(4)} ? {then_expr.text} : {else_expr.text}", 3)]
-            return else_end_idx
+            return min(else_end_idx, hi)
         frame.stack = base_stack
         cond_text = cond.text if is_false_jump else _negate(cond)
         statements.append(f"if ({cond_text}) {{")
@@ -1157,15 +1233,16 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
         statements.append("} else {")
         statements.extend("  " + s for s in else_stmts)
         statements.append("}")
-        return else_end_idx
+        return min(else_end_idx, hi)
 
-    then_stmts = _process(frame, instructions, i + 1, target_idx, indent, loops)
+    then_stmts = _process(frame, instructions, i + 1,
+                          min(target_idx, hi), indent, loops)
     frame.stack = base_stack
     cond_text = cond.text if is_false_jump else _negate(cond)
     statements.append(f"if ({cond_text}) {{")
     statements.extend("  " + s for s in then_stmts)
     statements.append("}")
-    return target_idx
+    return min(target_idx, hi)
 
 
 def lo_is_goto(instructions, idx, after):
