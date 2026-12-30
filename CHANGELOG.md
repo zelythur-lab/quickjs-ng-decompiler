@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Official corpus baseline rises to 122/123 (test_closure and
+  test_std pass; only test_language remains).
+- `with` blocks and eval-created var scopes recover: scope
+  resolution chains (with_get_var/with_get_ref/with_make_ref/
+  with_put_var/with_delete_var plus their fallbacks) collapse to
+  plain identifier references inside an emitted `with` block, and
+  make_ref/put_ref_value assignments, post-inc/dec write-backs and
+  assignment expressions through a reference recover.
+- Strict mode is restored with a `"use strict";` directive, so
+  `this` boxing and eval scope match the original.
+- Declarations are no longer lost when the initializer value is
+  used immediately (set_loc), when a let/var is assigned a function
+  expression, or when a var initializer stays an assignment
+  expression (the var declaration hoists, as var itself does).
+- `for (let i ...)` loops keep the for form, preserving the
+  per-iteration binding closures and eval capture; locals in an
+  eval-containing function keep their original names.
+
 ## 1.19.0
 
 - Official corpus baseline rises 111/123 -> 119/123 (test_loop,

@@ -42,6 +42,8 @@ class Expr:
     template: bool = False  # came from to_propkey (template literal part)
     global_eval: bool = False  # bare global `eval` loaded by get_var
     explicit_undef: bool = False  # source `undefined`, not the opcode
+    ref_name: str | None = None  # identifier of a make_ref pair (atom slot)
+    ref_decl: str = ""  # "var " when the ref target is a var declaration
 
     def wrap(self, min_prec: int) -> str:
         return f"({self.text})" if self.prec < min_prec else self.text
@@ -162,6 +164,7 @@ class _Frame:
     skip_drops: int = 0
     skip_indices: set = field(default_factory=set)
     loc_rename: dict = field(default_factory=dict)
+    pending_decl: set = field(default_factory=set)  # set_loc_uninitialized
     var_ref_rename: dict = field(default_factory=dict)
     arg_rename: dict = field(default_factory=dict)
     emitted_funcs: set = field(default_factory=set)
@@ -193,6 +196,12 @@ class _Frame:
     def loc_is_const(self, idx: int) -> bool:
         vd_idx = self.func.arg_count + idx
         return vd_idx < len(self.func.vardefs) and self.func.vardefs[vd_idx].is_const
+
+    def loc_var_kind(self, idx: int) -> int:
+        vd_idx = self.func.arg_count + idx
+        if vd_idx < len(self.func.vardefs):
+            return self.func.vardefs[vd_idx].var_kind
+        return 0
 
     def loc_kind(self, idx: int) -> str:
         # var locals are not lexical: emitting let for them changes
@@ -246,6 +255,182 @@ def _negate(cond: Expr) -> str:
 
 def _is_jump(name: str) -> bool:
     return name.startswith(("if_false", "if_true", "goto"))
+
+
+def _scope_get_name(frame, ins):
+    """Name of a get_loc/get_arg/get_var_ref, or None for other ops."""
+    if ins.name.startswith("get_loc") and ins.name != "get_loc0_loc1":
+        return frame.loc_name(ins.operands[0])
+    if ins.name.startswith("get_arg"):
+        return frame.arg_name(ins.operands[0])
+    if ins.name.startswith("get_var_ref"):
+        return frame.var_ref_name(ins.operands[0])
+    return None
+
+
+def _parse_scope_chain(frame, instructions, i):
+    """Parse a with/var scope resolution chain starting at i.
+
+    Inside a `with` block (or a function containing a direct eval,
+    which creates a <var> scope), every identifier reference compiles
+    to a chain that probes each scope object in turn and falls back
+    to the statically resolved binding:
+
+        get_loc <with>; with_get_var 'x', L, 1
+        get_loc <var>;  with_get_var 'x', L, 0
+        get_var 'x'          (or get_loc/get_arg/get_var_ref)
+    L:
+
+    The with_* op jumps to L when the scope object has the property;
+    otherwise execution falls through to the next probe.  The whole
+    chain is one identifier reference, so it collapses to the plain
+    name (the enclosing `with` block, emitted by _process, restores
+    the dynamic resolution on recompile).
+
+    Returns (kind, name, end_idx, fallback_ins) or None.  kind is
+    the with_* suffix: get_var, get_var_undef, get_ref, make_ref,
+    put_var or delete_var.
+    """
+    j = i
+    kind = name = None
+    while j < len(instructions):
+        ins = instructions[j]
+        scope = _scope_get_name(frame, ins)
+        if scope is not None and scope.startswith("<") \
+                and j + 1 < len(instructions) \
+                and instructions[j + 1].name.startswith("with_"):
+            j += 1
+            continue
+        if ins.name.startswith("with_"):
+            this_kind = ins.name[len("with_"):]
+            this_name = str(ins.operands[0])
+            if kind is None:
+                kind, name = this_kind, this_name
+            elif (this_kind, this_name) != (kind, name):
+                return None
+            j += 1
+            continue
+        break
+    if kind is None or j >= len(instructions):
+        return None
+    fallback = instructions[j]
+    if kind in ("get_var", "get_var_undef"):
+        if not fallback.name.startswith(
+                ("get_var", "get_loc", "get_arg")):
+            return None
+        return kind, name, j + 1, fallback
+    if kind == "get_ref":
+        # fallback: undefined; get_X  (this = undefined)
+        if fallback.name == "undefined" and j + 1 < len(instructions) \
+                and instructions[j + 1].name.startswith(
+                    ("get_var", "get_loc", "get_arg")):
+            return kind, name, j + 2, instructions[j + 1]
+        if fallback.name.startswith(("get_var", "get_loc", "get_arg")):
+            return kind, name, j + 1, fallback
+        return None
+    if kind == "make_ref":
+        if fallback.name not in ("make_var_ref", "make_loc_ref",
+                                 "make_arg_ref", "make_var_ref_ref"):
+            return None
+        return kind, name, j + 1, fallback
+    if kind == "put_var":
+        if not fallback.name.startswith(
+                ("put_var", "put_loc", "put_arg")):
+            return None
+        return kind, name, j + 1, fallback
+    if kind == "delete_var":
+        if fallback.name != "delete_var":
+            return None
+        return kind, name, j + 1, fallback
+    return None
+
+
+def _with_body_end(frame, instructions, body_lo, hi, with_idx, by_offset):
+    """End index (exclusive) of a `with` body starting at body_lo.
+
+    There is no explicit end marker unless the with scope is captured
+    by a closure (close_loc).  Otherwise the body is exactly the
+    statements whose identifier chains probe this <with> local, so
+    take the last such chain and extend over the rest of its
+    statement and any structure (if/else, loop, try) that contains
+    it, judged by forward conditional-jump targets.
+    """
+    last = None
+    for k in range(body_lo, hi):
+        ins = instructions[k]
+        if k == body_lo and ins.name.startswith("with_"):
+            last = k
+        elif ins.name.startswith("get_loc") and ins.operands \
+                and ins.operands[0] == with_idx \
+                and k + 1 < hi \
+                and instructions[k + 1].name.startswith("with_"):
+            last = k
+    if last is None:
+        return body_lo
+    # a captured with scope is closed explicitly after its last use
+    for k in range(last, hi):
+        ins = instructions[k]
+        if ins.name == "close_loc" and ins.operands \
+                and ins.operands[0] == with_idx:
+            return k + 1
+    chain = _parse_scope_chain(frame, instructions, last)
+    end = chain[2] if chain else last + 1
+    # simulated stack depth at the last chain, for statement-end
+    # detection during completion extension below
+    depth = 0
+    k = body_lo
+    while k < last:
+        parsed = _parse_scope_chain(frame, instructions, k)
+        if parsed is not None:
+            depth += {"get_var": 1, "get_var_undef": 1, "get_ref": 2,
+                      "make_ref": 2, "put_var": -1,
+                      "delete_var": 1}[parsed[0]]
+            k = parsed[2]
+        else:
+            depth += instructions[k].n_push - instructions[k].n_pop
+            k += 1
+    chain_depth = depth
+    if chain:
+        depth += {"get_var": 1, "get_var_undef": 1, "get_ref": 2,
+                  "make_ref": 2, "put_var": -1,
+                  "delete_var": 1}[chain[0]]
+    structural = end
+    stop_after = ("drop", "put_ref_value", "put_field", "put_array_el",
+                  "return", "return_undef", "return_async", "throw",
+                  "inc_loc", "dec_loc", "add_loc", "iterator_close",
+                  "close_loc", "define_func")
+    while end < hi:
+        # structures containing the last chain extend to their target
+        for k in range(body_lo, end):
+            ins = instructions[k]
+            if (ins.name.startswith(("if_false", "if_true"))
+                    or ins.name == "catch") and ins.operands:
+                target_idx = by_offset.get(ins.operands[0])
+                if target_idx is not None and end < target_idx <= hi:
+                    structural = max(structural, target_idx)
+        ins = instructions[end]
+        parsed = _parse_scope_chain(frame, instructions, end)
+        if parsed is not None:
+            depth += {"get_var": 1, "get_var_undef": 1, "get_ref": 2,
+                      "make_ref": 2, "put_var": -1,
+                      "delete_var": 1}[parsed[0]]
+            end = parsed[2]
+            continue
+        depth += ins.n_push - ins.n_pop
+        end += 1
+        if end <= structural:
+            continue
+        if ins.name in stop_after \
+                or ins.name.startswith(("put_loc", "put_arg",
+                                        "put_var_ref", "put_var")):
+            if depth <= chain_depth:
+                break
+        elif ins.name.startswith("goto") and ins.operands \
+                and ins.operands[0] < ins.offset \
+                and body_lo < len(instructions) \
+                and ins.operands[0] >= instructions[body_lo].offset:
+            break  # loop back-edge: the loop is the last statement
+    return end
 
 
 def _array_pattern_names(frame, instructions, j, hi, indent, loops,
@@ -343,6 +528,32 @@ def _process(frame, instructions, lo, hi, indent, loops):
             i += 1
             continue
         ins = instructions[i]
+
+        # with: <obj>; set_loc_uninitialized <with>; to_object;
+        # set_loc/put_loc <with>; body.  The set_ form leaves the
+        # scope object on the stack for the body's first chain.
+        if ins.name == "set_loc_uninitialized" and i + 2 < hi \
+                and frame.loc_name(ins.operands[0]) == "<with>" \
+                and instructions[i + 1].name == "to_object" \
+                and instructions[i + 2].name.startswith(
+                    ("set_loc", "put_loc")) \
+                and instructions[i + 2].operands[0] == ins.operands[0]:
+            obj = frame.pop()
+            placeholder = None
+            if instructions[i + 2].name.startswith("set_loc"):
+                placeholder = Expr("<with>")
+                frame.stack.append(placeholder)
+            end = _with_body_end(frame, instructions, i + 3, hi,
+                                 ins.operands[0], by_offset)
+            body = _process(frame, instructions, i + 3, end, indent,
+                            loops)
+            if placeholder is not None and placeholder in frame.stack:
+                frame.stack.remove(placeholder)
+            statements.append(f"with ({obj.text}) {{")
+            statements.extend("  " + b for b in body)
+            statements.append("}")
+            i = end
+            continue
 
         # for-of / for-in: <src>; for_of_start; goto Lnext;
         # put_loc var; body; Lnext: for_of_next; if_false Lbody; drop...
@@ -687,8 +898,11 @@ def _process(frame, instructions, lo, hi, indent, loops):
                     continue
 
         # class fields initializer call inside constructor: skip it
+        # (but a captured <with>/<var> scope get starts a chain)
         if ins.name.startswith("get_var_ref") and \
-                frame.var_ref_name(ins.operands[0]).startswith("<"):
+                frame.var_ref_name(ins.operands[0]).startswith("<") and \
+                not (i + 1 < hi
+                     and instructions[i + 1].name.startswith("with_")):
             j = i
             while j < hi and instructions[j].name != "drop":
                 j += 1
@@ -1351,6 +1565,40 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
             statements.append(f"if ({text}) {action};")
             return target_idx
 
+    # if without else followed by assignment destructuring: the
+    # compiler merges the destructuring entry goto into this jump,
+    # so the pattern (dup; for_of_start/to_object) sits between the
+    # then branch and the source block this jump targets:
+    #   if_* Lsrc; <then>; goto Lsrc; Lpat: dup; for_of_start; ...;
+    #   goto Lafter; Lsrc: <src>; goto Lpat; Lafter:
+    # The pattern is not an else branch. Emit the if with the then
+    # branch ending before the pattern, then resume at the goto
+    # before the pattern so the goto-destructuring handler in
+    # _process picks it up as a normal entry goto.
+    for p in range(i + 2, target_idx - 1):
+        if instructions[p].name == "dup" and \
+                instructions[p + 1].name in ("for_of_start", "to_object") and \
+                instructions[p - 1].name.startswith("goto") and \
+                instructions[p - 1].operands \
+                and instructions[p - 1].operands[0] == target:
+            pat_offset = instructions[p].offset
+            src_goto = any(
+                instructions[k].name.startswith("goto")
+                and instructions[k].operands
+                and instructions[k].operands[0] == pat_offset
+                for k in range(target_idx, hi))
+            if not src_goto:
+                continue
+            base_stack = list(frame.stack)
+            then_stmts = _process(frame, instructions, i + 1, p - 1,
+                                  indent, loops)
+            frame.stack = base_stack
+            cond_text = cond.text if is_false_jump else _negate(cond)
+            statements.append(f"if ({cond_text}) {{")
+            statements.extend("  " + s for s in then_stmts)
+            statements.append("}")
+            return p - 1
+
     # else branch? instruction right before target is goto past it
     else_end_idx = None
     then_hi = target_idx - 1
@@ -1606,7 +1854,24 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
     # with the increment at the body tail would skip it, so use
     # for form whenever the body continues
     body_continues = any("continue;" in s for s in body)
-    if len(increment_stmts) == 1 and not tail_increment and (
+    # a let/const init pulled into a for head also restores the
+    # per-iteration binding closures/eval in the body capture;
+    # while form would share one binding across iterations.  Only
+    # when the variable is not referenced after the loop, since
+    # the for head shrinks its scope to the loop.
+    let_init_for = False
+    if tail_increment and init is not None \
+            and init.startswith(("let ", "const ")):
+        tail_put = instructions[body_end - 2] \
+            if body_end >= 2 else None
+        if tail_put is not None and tail_put.name.startswith("put_loc"):
+            idx = tail_put.operands[0]
+            let_init_for = not any(
+                ins.name.startswith(("get_loc", "put_loc", "set_loc"))
+                and ins.operands and ins.operands[0] == idx
+                for ins in instructions[end_idx:])
+    if len(increment_stmts) == 1 and (
+            not tail_increment or let_init_for) and (
             init is not None or body_continues):
         if init is not None:
             statements.pop()
@@ -1957,9 +2222,27 @@ def _mark_param_prologue(frame, func, resolve_atom):
     frame.skip_indices = skip
 
 
+def _contains_eval(func: Function, resolve_atom) -> bool:
+    # only this function's own eval: a nested function's eval
+    # referencing an outer local by name would also break under
+    # renaming, but treating every ancestor as eval-containing
+    # leaves duplicate top-level declarations unrenamed and the
+    # recovered script does not compile at all
+    return any(ins.name in ("eval", "apply_eval")
+               for ins in disassemble(func, resolve_atom))
+
+
 def _function_source(func: Function, resolve_atom, indent: int,
                      exports=None, declared=None) -> list[str]:
     frame = _Frame(func, resolve_atom)
+    # direct eval resolves names in this scope by their original
+    # spelling, so shadow-renaming a local breaks eval'd code that
+    # references it; keep original names when eval is present.
+    # Top-level scripts are excluded: their duplicate declarations
+    # are global bindings flattened out of blocks, and unrenamed
+    # they collide and the recovered script does not compile.
+    rename = func.name == "<eval>" \
+        or not _contains_eval(func, resolve_atom)
     seen = set()
     for i in range(min(func.arg_count, len(func.vardefs))):
         name = str(func.vardefs[i].name)
@@ -1986,7 +2269,7 @@ def _function_source(func: Function, resolve_atom, indent: int,
         if vd_idx >= len(func.vardefs):
             break
         name = str(func.vardefs[vd_idx].name)
-        if name in seen and not name.startswith("<"):
+        if rename and name in seen and not name.startswith("<"):
             n = 2
             while f"{name}${n}" in seen:
                 n += 1
@@ -2036,6 +2319,44 @@ def _function_source(func: Function, resolve_atom, indent: int,
         ("function ", "async function ", "function* "))]
     if decls:
         statements = decls + [s for s in statements if s not in decls]
+    if func.is_strict:
+        # strictness changes this-boxing, eval scope and assignment
+        # to undeclared names; restore it with a directive.  A
+        # directive is a SyntaxError with non-simple parameters
+        # (defaults/rest/patterns), which only occur in code that
+        # is strict through its context (module/class) anyway.
+        defaults, rest_idx, _, patterns = _param_info(func,
+                                                      resolve_atom)
+        if not defaults and rest_idx is None and not patterns:
+            statements = ['"use strict";'] + [
+                s for s in statements if s != '"use strict";']
+    # var locals whose declaration was never emitted (initializer
+    # kept as an assignment expression by set_loc, or no
+    # initializer): hoist the declaration, as var itself hoists,
+    # or the assignment creates a global / throws in strict mode
+    hoisted = []
+    for idx in range(func.var_count):
+        if ("loc", idx) in frame.local_declared \
+                or frame.loc_kind(idx) != "var" \
+                or frame.loc_var_kind(idx) != 0:
+            continue
+        name = frame.loc_name(idx)
+        if not IDENT.match(name) or name in ("this", "arguments"):
+            continue
+        if any(s.startswith((f"var {name} =", f"var {name};",
+                             f"function {name}("))
+               for s in statements):
+            continue
+        # a same-named let/const in this body (a destructuring
+        # target the var slot also serves, or a shadow in a nested
+        # block) would collide with or rename against the hoist
+        if re.search(rf"\b(?:let|const)\b[^;]*\b{re.escape(name)}\b",
+                     "\n".join(statements)):
+            continue
+        hoisted.append(f"var {name};")
+    if hoisted:
+        at = 1 if statements[:1] == ['"use strict";'] else 0
+        statements = statements[:at] + hoisted + statements[at:]
     pad = "  " * indent
     return [pad + stmt for stmt in statements]
 
@@ -2081,6 +2402,53 @@ def _exec_one(frame, instructions, i, indent, statements):
             else:
                 frame.stack.append(Expr(f"{target} = {value.text}", 2))
             return i + 2
+
+    # with/var scope resolution chain: one identifier reference
+    chain = _parse_scope_chain(frame, instructions, i)
+    if chain is not None:
+        kind, ref_name, end, fallback = chain
+        if name.startswith("with_"):
+            frame.pop()  # scope object left by the with entry
+        if kind in ("get_var", "get_var_undef"):
+            frame.stack.append(Expr(
+                ref_name, global_eval=(ref_name == "eval")))
+        elif kind == "get_ref":
+            frame.stack.append(Expr("undefined"))
+            frame.stack.append(Expr(
+                ref_name, global_eval=(ref_name == "eval")))
+        elif kind == "make_ref":
+            decl = ""
+            if fallback.name == "make_loc_ref" \
+                    and frame.loc_kind(fallback.operands[1]) == "var" \
+                    and ("loc", fallback.operands[1]) \
+                    not in frame.local_declared:
+                decl = "var "
+                frame.local_declared.add(("loc", fallback.operands[1]))
+            frame.stack.append(Expr("/* ref */"))
+            frame.stack.append(Expr(ref_name, ref_name=ref_name,
+                                    ref_decl=decl))
+        elif kind == "put_var":
+            # stack: result copy, value to store.  The copy is the
+            # assignment result (or the old value for x++).
+            value = frame.pop()
+            result = frame.stack[-1] if frame.stack else None
+            if result is not None and value.text == ref_name \
+                    and result.text in (f"{ref_name}++",
+                                        f"{ref_name}--"):
+                pass  # post-inc/dec write-back; result already right
+            elif result is not None and result.text == value.text:
+                if value.text == f"{ref_name} + 1":
+                    frame.stack[-1] = Expr(f"++{ref_name}", 15)
+                elif value.text == f"{ref_name} - 1":
+                    frame.stack[-1] = Expr(f"--{ref_name}", 15)
+                else:
+                    frame.stack[-1] = Expr(
+                        f"{ref_name} = {value.text}", 2)
+            else:
+                frame.statements.append(f"{ref_name} = {value.text};")
+        elif kind == "delete_var":
+            frame.stack.append(Expr(f"delete {ref_name}", 14))
+        return end
 
     if name.startswith("push_") and name[5:].isdigit():
         frame.stack.append(Expr(name[5:]))
@@ -2204,12 +2572,24 @@ def _exec_one(frame, instructions, i, indent, statements):
                 f"++{target}", f"--{target}"):
             # r = ++a: the set_ is part of the ++ itself
             frame.stack.append(value)
+        elif name.startswith("set_loc") and target is not None \
+                and ops[0] in frame.pending_decl \
+                and ("loc", ops[0]) not in frame.local_declared:
+            # let/const declaration whose initializer value is used
+            # by the next instruction: emit the declaration, keep
+            # the name on the stack for that use
+            frame.pending_decl.discard(ops[0])
+            frame.local_declared.add(("loc", ops[0]))
+            frame.statements.append(
+                f"{frame.loc_kind(ops[0])} {target} = {value.text};")
+            frame.stack.append(Expr(target))
         elif target is not None:
             frame.stack.append(Expr(f"{target} = {value.text}", prec=3))
         else:
             frame.stack.append(value)
     elif name == "set_loc_uninitialized":
-        pass
+        if frame.loc_name(ops[0]) != "<with>":
+            frame.pending_decl.add(ops[0])
     elif name == "check_define_var":
         pass
     elif name == "define_var":
@@ -2295,7 +2675,8 @@ def _exec_one(frame, instructions, i, indent, statements):
         callee = frame.pop()
         frame.pop()  # this
         frame.stack.append(Expr(
-            f"{callee.wrap(18)}({', '.join(a.text for a in args)})", 18))
+            f"{_callee_text(callee)}({', '.join(a.text for a in args)})",
+            18))
     elif name == "perm3":
         c, b, a = frame.pop(), frame.pop(), frame.pop()
         frame.stack.extend([b, a, c])
@@ -2482,9 +2863,39 @@ def _exec_one(frame, instructions, i, indent, statements):
             frame.stack.append(Expr(
                 f"Object.defineProperty({obj.text}, {key.text}, "
                 f"{{ value: {method.text} }})"))
-    elif name in ("with_get_var", "with_get_ref", "with_make_ref"):
-        frame.pop()
-        frame.stack.append(Expr(str(ops[0])))
+    elif name == "get_ref_value":
+        # obj, atom -> obj, atom, value
+        atom = frame.pop()
+        obj = frame.pop()
+        frame.stack.append(obj)
+        frame.stack.append(atom)
+        frame.stack.append(Expr(atom.ref_name or atom.text))
+    elif name == "put_ref_value":
+        # obj, atom, value -> ; an insert3 copy below the ref is
+        # the assignment result, a post-inc/dec marker below it is
+        # the old value and this store is its write-back
+        value = frame.pop()
+        atom = frame.pop()
+        frame.pop()  # ref object
+        target = atom.ref_name or atom.text
+        below = frame.stack[-1] if frame.stack else None
+        if below is not None and value.text == target \
+                and below.text in (f"{target}++", f"{target}--"):
+            pass
+        elif below is not None and below.text == value.text \
+                and i > 0 and instructions[i - 1].name == "insert3":
+            if value.text == f"{target} + 1":
+                frame.stack[-1] = Expr(f"++{target}", 15)
+            elif value.text == f"{target} - 1":
+                frame.stack[-1] = Expr(f"--{target}", 15)
+            else:
+                frame.stack[-1] = Expr(f"{target} = {value.text}", 2)
+        elif value.text == target and below is not None \
+                and below.text in (f"{target} + 1", f"{target} - 1"):
+            pass  # unreachable in practice; keep stack honest
+        else:
+            frame.statements.append(
+                f"{atom.ref_decl}{target} = {value.text};")
     elif name == "set_name_computed":
         pass  # key, func stay on stack
     elif name in ("get_array_el2", "to_propkey2"):
@@ -2759,17 +3170,25 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         # same name in a later block is a different local slot
         kind = frame.loc_kind(ops[0])
         frame.local_declared.add(("loc", ops[0]))
-        if kind == "var" and value.func is not None and \
-                str(value.func.name) == target and value.text.startswith(
-                    ("function ", "function* ", "async function")):
-            # a function declaration stored into its var-like local;
-            # "var gen = function* gen() {}" recompiles to a different
-            # shape than the declaration it came from
-            frame.statements.append(value.text.rstrip(";"))
+        frame.pending_decl.discard(ops[0])
+        if value.func is not None \
+                and (kind == "var" or frame.loc_var_kind(ops[0]) == 1) \
+                and value.text.startswith(
+                    ("function ", "function* ", "async function")) \
+                and (str(value.func.name) == target
+                     or target.startswith(str(value.func.name) + "$")):
+            # function declaration stored into its local (var-like,
+            # or block-scoped with var_kind 1); a let/const assigned
+            # a same-named function expression keeps its declaration
+            # below instead.  A shadow-renamed target renames the
+            # declaration too, or the next round trip renames back.
+            text = re.sub(
+                rf"^((?:async )?function\*? ){re.escape(str(value.func.name))}\(",
+                rf"\g<1>{target}(", value.text.rstrip(";"), count=1)
+            frame.statements.append(text)
             return
-        if not value.text.startswith("function "):
-            frame.statements.append(f"{kind} {target} = {value.text};")
-            return
+        frame.statements.append(f"{kind} {target} = {value.text};")
+        return
     frame.statements.append(f"{target} = {value.text};")
 
 
