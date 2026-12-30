@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## 1.20.0
 
-- Official corpus baseline rises to 122/123 (test_closure and
-  test_std pass; only test_language remains).
+- Official corpus baseline rises to 123/123: every official
+  QuickJS-NG test file qjsc can compile standalone now round-trips
+  (test_closure, test_std and test_language pass; 4 files qjsc
+  itself cannot compile are skipped).
+- Optional chaining tails recover (`delete a?.b["c"]`, `(a?.b)()`),
+  class static/instance fields recover into the class body, sloppy
+  function-name assignment and captured-variable function assignment
+  recover without false declarations.
 - `with` blocks and eval-created var scopes recover: scope
   resolution chains (with_get_var/with_get_ref/with_make_ref/
   with_put_var/with_delete_var plus their fallbacks) collapse to
