@@ -328,14 +328,61 @@ def _process(frame, instructions, lo, hi, indent, loops):
             src = frame.pop()
             body_lo = i + 3
             member_target = None
-            if i + 4 < hi and instructions[i + 3].name == "swap" and \
-                    instructions[i + 4].name == "put_field":
-                obj_name = _put_target(frame, put_ins) or (
-                    frame.arg_name(put_ins.operands[0])
-                    if put_ins.name.startswith("get_arg") else None)
-                if obj_name:
-                    member_target = f"{obj_name}.{instructions[i + 4].operands[0]}"
-                    body_lo = i + 5
+            if var_name is None and put_ins.name not in (
+                    "for_of_start", "to_object", "using_check"):
+                # member target: <obj expr>; swap; put_field 'x'
+                #   for (a.x in ...) / for (o.a.b of ...)
+                # <obj expr>; <key expr>; rot3l; put_array_el
+                #   for (a[0] in ...) / for (o[k] of ...)
+                # <obj expr>; swap; get_var_ref #x; put_private_field
+                # The iterated value sits under the reference expr, so
+                # replay the reference instructions on a fresh stack.
+                j = i + 2
+                while j < next_idx:
+                    nm = instructions[j].name
+                    nxt_nm = instructions[j + 1].name \
+                        if j + 1 < next_idx else ""
+                    if nm == "swap" and nxt_nm == "put_field":
+                        want, end = 1, j + 2
+                        break
+                    if nm == "rot3l" and nxt_nm == "put_array_el":
+                        want, end = 2, j + 2
+                        break
+                    if nm == "swap" and nxt_nm.startswith("get_var_ref") \
+                            and j + 2 < next_idx and \
+                            instructions[j + 2].name == "put_private_field":
+                        want, end = 1, j + 3
+                        break
+                    if nm.startswith(("goto", "if_", "put_", "set_",
+                                      "drop", "return", "throw", "catch")):
+                        j = next_idx
+                        break
+                    j += 1
+                if j < next_idx:
+                    saved_stack = frame.stack
+                    frame.stack = []
+                    dummy: list[str] = []
+                    k = i + 2
+                    while k < j:
+                        k = _exec_one(frame, instructions, k, indent,
+                                      dummy)
+                    ref = frame.stack
+                    frame.stack = saved_stack
+                    if not dummy and len(ref) == want and all(
+                            "stack underflow" not in e.text for e in ref):
+                        if want == 2:
+                            member_target = \
+                                f"{ref[0].wrap(18)}[{ref[1].text}]"
+                        elif instructions[j + 1].name == "put_field":
+                            field = str(instructions[j + 1].operands[0])
+                            member_target = f"{ref[0].wrap(18)}.{field}" \
+                                if IDENT.match(field) else \
+                                f"{ref[0].wrap(18)}[{json.dumps(field)}]"
+                        else:
+                            priv = frame.var_ref_name(
+                                instructions[j + 1].operands[0])
+                            member_target = f"{ref[0].wrap(18)}.{priv}"
+                        body_lo = end
             if put_ins.name == "for_of_start":
                 # array destructuring: for_of_next; drop; put_loc x; ...
                 names = []
@@ -375,7 +422,9 @@ def _process(frame, instructions, lo, hi, indent, loops):
                             loops + [{"head": instructions[i + 2].offset,
                                       "end": -1, "continue": -1}])
             kind = using_kind or "const"
-            if using_kind is None and put_ins.operands:
+            if using_kind is None and member_target is None and \
+                    put_ins.operands and \
+                    isinstance(put_ins.operands[0], int):
                 kind = frame.loc_kind(put_ins.operands[0])
             op = "of" if ins.name != "for_in_start" else "in"
             await_kw = "await " if ins.name == "for_await_of_start" else ""
@@ -781,9 +830,14 @@ def _process_switch(frame, instructions, i, hi, indent, loops,
                     instructions[body_hi - 1].name.startswith("goto"):
                 trailing_goto = instructions[body_hi - 1].operands[0]
                 cand = by_offset.get(trailing_goto)
-                if cand is not None and cand >= next_p and (
-                        cand >= hi or instructions[cand].name in
-                        ("drop", "return_undef")):
+                # switch end is the subject drop (or tail return);
+                # a goto past hi may instead be a loop continue
+                # landing on the increment, so do not infer the end
+                # from cand >= hi alone, and never overwrite a
+                # confirmed end with a later case's jump
+                if cand is not None and cand >= next_p and \
+                        instructions[cand].name in ("drop", "return_undef") \
+                        and (end_idx is None or cand == end_idx):
                     end_idx, end_offset = cand, trailing_goto
                 body_hi -= 1
             segments.append([ranges, body_lo, body_hi, trailing_goto])
@@ -850,29 +904,46 @@ def _process_switch(frame, instructions, i, hi, indent, loops,
         body = [b for b in body if b.strip() != f"{subject.text};"]
         if tail_return and body and body[-1].strip() == "return;":
             body.pop()
-        add_break = True
+        terminator = "break;"
         if body and body[-1].strip().startswith(("return", "throw")):
-            add_break = False
+            terminator = None
         elif trailing_goto is not None and trailing_goto in body_starts \
                 and trailing_goto != end_offset:
-            add_break = False  # fallthrough into the next case body
+            terminator = None  # fallthrough into the next case body
         elif trailing_goto is None and idx + 1 < len(segments) and \
                 segments[idx + 1][0] is None and \
                 body_hi >= segments[idx + 1][1]:
-            add_break = False  # fallthrough into the default body
-        cases.append((values, body, add_break))
+            terminator = None  # fallthrough into the default body
+        elif trailing_goto is not None and loops and \
+                trailing_goto != end_offset:
+            # case ends in a loop continue: goto the loop head, the
+            # continue target, or the increment tail that jumps back
+            # to the head (for-loop continue inside a switch)
+            tgt = by_offset.get(trailing_goto)
+            if trailing_goto in (loops[-1]["head"],
+                                 loops[-1].get("continue")):
+                terminator = "continue;"
+            elif tgt is not None and trailing_goto != loops[-1]["end"] \
+                    and any(instructions[k].name.startswith("goto")
+                            and instructions[k].operands
+                            and instructions[k].operands[0]
+                            == loops[-1]["head"]
+                            for k in range(tgt, min(tgt + 7,
+                                                    len(instructions)))):
+                terminator = "continue;"
+        cases.append((values, body, terminator))
     frame.stack = list(base_stack)
     frame.pop()  # subject
     statements.append(f"switch ({subject.text}) {{")
-    for values, body, add_break in cases:
+    for values, body, terminator in cases:
         if values is None:
             statements.append("  default:")
         else:
             for value in values:
                 statements.append(f"  case {value}:")
         statements.extend("    " + b for b in body)
-        if add_break:
-            statements.append("    break;")
+        if terminator:
+            statements.append("    " + terminator)
     statements.append("}")
     return resume
 
@@ -1113,17 +1184,23 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
     after_nip = nip_idx + 1
     if after_nip < hi and instructions[after_nip].name == "gosub":
         finally_target = instructions[after_nip].operands[0]
-    # catch clause
+    # catch clause; a handler of gosub Lfin; throw is finally-only
+    # (return/break inside try/finally), not a catch clause
     j = catch_idx
     catch_var = None
-    if j < hi and instructions[j].name.startswith("put_loc"):
+    has_catch = not (j + 1 < hi and instructions[j].name == "gosub"
+                     and instructions[j + 1].name == "throw")
+    if not has_catch:
+        finally_target = instructions[j].operands[0]
+    if has_catch and j < hi and instructions[j].name.startswith("put_loc"):
         catch_var = frame.loc_name(instructions[j].operands[0])
         j += 1
-    elif j < hi and instructions[j].name == "drop":
+    elif has_catch and j < hi and instructions[j].name == "drop":
         j += 1
     # optional rethrow guard: catch L; ... nip_catch; gosub; return; L: gosub; throw
     end_idx = hi
-    if j < hi and instructions[j].name == "catch":
+    catch_body = []
+    if has_catch and j < hi and instructions[j].name == "catch":
         guard_target = by_offset.get(instructions[j].operands[0], hi)
         catch_body = _process(frame, instructions, j + 1, guard_target,
                               indent, loops)
@@ -1144,7 +1221,7 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         if finally_target is None and guard_target < hi \
                 and instructions[guard_target].name == "throw":
             end_idx = guard_target + 1
-    else:
+    elif has_catch:
         # no finally: catch body runs to end of region or a goto target
         catch_body = _process(frame, instructions, j, hi, indent, loops)
         end_idx = hi
@@ -1159,11 +1236,12 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         end_idx = ret_idx + 1
     statements.append("try {")
     statements.extend("  " + s for s in try_stmts)
-    if catch_var:
-        statements.append(f"}} catch ({catch_var}) {{")
-    else:
-        statements.append("} catch {")
-    statements.extend("  " + s for s in catch_body)
+    if has_catch:
+        if catch_var:
+            statements.append(f"}} catch ({catch_var}) {{")
+        else:
+            statements.append("} catch {")
+        statements.extend("  " + s for s in catch_body)
     if finally_stmts:
         statements.append("} finally {")
         statements.extend("  " + s for s in finally_stmts)
@@ -1178,11 +1256,9 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
     target_idx = by_offset.get(target, hi)
     cond = frame.pop()
     is_false_jump = ins.name.startswith("if_false")
-    if target_idx <= i:
-        statements.append(f"/* backward jump {ins.name} {target:04x} */")
-        return i + 1
 
-    # if (cond) break/continue inside a loop
+    # if (cond) break/continue inside a loop (continue may jump
+    # backward to the loop head)
     if loops and target in (loops[-1]["end"], loops[-1]["head"],
                             loops[-1].get("continue")):
         action = "break" if target == loops[-1]["end"] else "continue"
@@ -1195,6 +1271,28 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
         text = cond.text if not is_false_jump else _negate(cond)
         statements.append(f"if ({text}) break;")
         return i + 1
+
+    if target_idx <= i:
+        statements.append(f"/* backward jump {ins.name} {target:04x} */")
+        return i + 1
+
+    # jump over an unconditional break/continue goto:
+    # if_true L; goto Lend; L: ...  ==  if (!cond) break; ...
+    # (labelled break / continue compiled through a nested loop
+    # collapses to this shape)
+    if loops and i + 1 < hi and instructions[i + 1].name.startswith("goto") \
+            and instructions[i + 1].operands:
+        g = instructions[i + 1].operands[0]
+        if g in (loops[-1]["end"], loops[-1].get("switch_end")):
+            action = "break"
+        elif g in (loops[-1]["head"], loops[-1].get("continue")):
+            action = "continue"
+        else:
+            action = None
+        if action is not None and target_idx > i + 1:
+            text = _negate(cond) if not is_false_jump else cond.text
+            statements.append(f"if ({text}) {action};")
+            return target_idx
 
     # else branch? instruction right before target is goto past it
     else_end_idx = None
@@ -1240,11 +1338,23 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
             return min(else_end_idx, hi)
         frame.stack = base_stack
         cond_text = cond.text if is_false_jump else _negate(cond)
-        statements.append(f"if ({cond_text}) {{")
-        statements.extend("  " + s for s in then_stmts)
-        statements.append("} else {")
-        statements.extend("  " + s for s in else_stmts)
-        statements.append("}")
+        if not then_stmts and else_stmts:
+            # empty then-branch (e.g. labelled-break shape): flip so
+            # the recovered form recompiles to a stable shape
+            flipped = _negate(cond) if is_false_jump else cond.text
+            statements.append(f"if ({flipped}) {{")
+            statements.extend("  " + s for s in else_stmts)
+            statements.append("}")
+        elif then_stmts and not else_stmts:
+            statements.append(f"if ({cond_text}) {{")
+            statements.extend("  " + s for s in then_stmts)
+            statements.append("}")
+        else:
+            statements.append(f"if ({cond_text}) {{")
+            statements.extend("  " + s for s in then_stmts)
+            statements.append("} else {")
+            statements.extend("  " + s for s in else_stmts)
+            statements.append("}")
         return min(else_end_idx, hi)
 
     then_stmts = _process(frame, instructions, i + 1,

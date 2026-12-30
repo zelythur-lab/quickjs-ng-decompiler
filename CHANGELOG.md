@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.19.0
+
+- Official corpus baseline rises 111/123 -> 116/123 (test_loop
+  passes).
+- for-in/for-of member targets with computed keys and nested
+  objects (for (a[0] in obj), for (o.a.b of obj), private fields).
+- return inside try/finally no longer gains a bogus catch clause.
+- switch case ending in loop continue; switch end no longer
+  confused with the loop increment.
+- Labelled-break shape recovers as if (cond) break; empty
+  if/else branches flip to a stable form.
+
 ## 1.18.0
 
 - Object assignment destructuring, duplicate destructuring
