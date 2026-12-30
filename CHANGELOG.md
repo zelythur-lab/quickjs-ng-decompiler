@@ -2,8 +2,11 @@
 
 ## 1.19.0
 
-- Official corpus baseline rises 111/123 -> 116/123 (test_loop
-  passes).
+- Official corpus baseline rises 111/123 -> 117/123 (test_loop
+  and bug1908 pass).
+- Destructuring parameters with defaults recover, including empty
+  patterns that bind no name (({} = eval("1")) => ..., rest
+  (...[{} = ...])); the default block no longer swallows the body.
 - for-in/for-of member targets with computed keys and nested
   objects (for (a[0] in obj), for (o.a.b of obj), private fields).
 - return inside try/finally no longer gains a bogus catch clause.

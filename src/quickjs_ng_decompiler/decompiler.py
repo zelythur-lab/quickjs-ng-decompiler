@@ -175,7 +175,8 @@ class _Frame:
     def arg_name(self, idx: int) -> str:
         if idx in self.arg_rename:
             return self.arg_rename[idx]
-        if idx < len(self.func.vardefs):
+        if idx < len(self.func.vardefs) and \
+                self.func.vardefs[idx].name is not None:
             return str(self.func.vardefs[idx].name)
         return f"arg{idx}"
 
@@ -183,7 +184,8 @@ class _Frame:
         if idx in self.loc_rename:
             return self.loc_rename[idx]
         vd_idx = self.func.arg_count + idx
-        if vd_idx < len(self.func.vardefs):
+        if vd_idx < len(self.func.vardefs) and \
+                self.func.vardefs[vd_idx].name is not None:
             return str(self.func.vardefs[vd_idx].name)
         return f"loc{idx}"
 
@@ -276,6 +278,29 @@ def _array_pattern_names(frame, instructions, j, hi, indent, loops,
             pending_default = frame.pop().text
             j = target_idx
             continue
+        if ins.name == "dup" and j + 3 < hi and \
+                instructions[j + 1].name == "is_undefined" and \
+                instructions[j + 2].name.startswith("if_true") and \
+                instructions[j + 3].name in ("to_object", "for_of_start"):
+            # element is a pattern with a default: dup; is_undefined;
+            # if_true Ldef; <pattern>; goto Lnext; Ldef: drop;
+            # <default>; goto <pattern>; Lnext:
+            parsed = _pattern_default(frame, instructions, j, by_offset)
+            if parsed is not None:
+                pattern, default, next_idx, _skip = parsed
+                names.append(f"{pattern} = {default}")
+                filled = True
+                j = next_idx
+                continue
+        if ins.name in ("to_object", "for_of_start") and element_open \
+                and not filled:
+            # nested pattern element: for_of_next; drop; <pattern>
+            parsed = _parse_pattern(frame, instructions, j, by_offset)
+            if parsed is not None:
+                names.append(parsed[0])
+                filled = True
+                j = parsed[1]
+                continue
         if ins.name == "array_from" and ins.operands and \
                 ins.operands[0] == 0:
             rest_next = True
@@ -1570,6 +1595,177 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
 
 
 
+def _default_expr_text(frame, instructions, lo, hi):
+    """Evaluate instructions[lo:hi] as an expression, return its text."""
+    saved = frame.stack
+    frame.stack = []
+    try:
+        _process(frame, instructions, lo, hi, 0, [])
+        if not frame.stack:
+            return None
+        return frame.stack[-1].text
+    finally:
+        frame.stack = saved
+
+
+def _parse_pattern(frame, instructions, p, by_offset):
+    """Parse a destructuring pattern starting at to_object/for_of_start.
+
+    The value being destructured is on top of the stack. Returns
+    (pattern_text, index_after_pattern) or None if the shape is not
+    recognised. Empty patterns ({} / []) bind no name but still check
+    the value, so they must be recovered, not dropped.
+    """
+    if p >= len(instructions):
+        return None
+    ins = instructions[p]
+    if ins.name == "for_of_start":
+        names, j = _array_pattern_names(
+            frame, instructions, p + 1, len(instructions), 0, [],
+            by_offset)
+        if j >= len(instructions) or \
+                instructions[j].name != "iterator_close":
+            return None
+        seen = set()
+        deduped = []
+        for n in names:
+            if n and IDENT.fullmatch(n) and n in seen:
+                k = 2
+                while f"{n}${k}" in seen:
+                    k += 1
+                n = f"{n}${k}"
+            if n:
+                seen.add(n)
+            deduped.append(n)
+        return "[" + ", ".join(deduped) + "]", j + 1
+    if ins.name != "to_object":
+        return None
+    names = []
+    j = p + 1
+    while j < len(instructions):
+        cur = instructions[j]
+        if cur.name == "drop":
+            return "{" + ", ".join(names) + "}", j + 1
+        if cur.name == "object" and not names and j + 3 < len(instructions) \
+                and instructions[j + 1].name == "swap" \
+                and instructions[j + 2].name == "object" \
+                and instructions[j + 3].name == "copy_data_properties":
+            # {...rest} with no excluded fields:
+            # to_object; object; swap; object; copy_data_properties;
+            # put_loc rest; drop; drop
+            k = j + 4
+            if k < len(instructions) and \
+                    instructions[k].name.startswith("put_"):
+                target = _put_target(frame, instructions[k])
+                if target is not None and k + 1 < len(instructions) \
+                        and instructions[k + 1].name == "drop":
+                    names.append(f"...{target}")
+                    j = k + 2
+                    continue
+            return None
+        if cur.name.startswith("get_field2"):
+            field = str(cur.operands[0])
+            j += 1
+        elif cur.name == "dup" and j + 1 < len(instructions) and \
+                instructions[j + 1].name.startswith("get_field") and \
+                not instructions[j + 1].name.startswith("get_field2"):
+            field = str(instructions[j + 1].operands[0])
+            j += 2
+        else:
+            return None
+        if j + 3 < len(instructions) and instructions[j].name == "dup" \
+                and instructions[j + 1].name == "is_undefined" \
+                and instructions[j + 2].name.startswith("if_true") \
+                and instructions[j + 3].name in ("to_object",
+                                                 "for_of_start"):
+            parsed = _pattern_default(frame, instructions, j, by_offset)
+            if parsed is None:
+                return None
+            pattern, default, j, _skip = parsed
+            names.append(f"{field}: {pattern} = {default}")
+            continue
+        if j < len(instructions) and instructions[j].name in (
+                "to_object", "for_of_start"):
+            parsed = _parse_pattern(frame, instructions, j, by_offset)
+            if parsed is None:
+                return None
+            names.append(f"{field}: {parsed[0]}")
+            j = parsed[1]
+            continue
+        default = None
+        if j + 3 < len(instructions) and instructions[j].name == "dup" \
+                and instructions[j + 1].name == "is_undefined" \
+                and instructions[j + 2].name.startswith("if_false") \
+                and instructions[j + 3].name == "drop":
+            target_idx = by_offset.get(instructions[j + 2].operands[0])
+            if target_idx is None:
+                return None
+            default = _default_expr_text(
+                frame, instructions, j + 4, target_idx)
+            if default is None:
+                return None
+            j = target_idx
+        if j >= len(instructions) or \
+                not instructions[j].name.startswith("put_"):
+            return None
+        target = _put_target(frame, instructions[j])
+        if target is None:
+            return None
+        j += 1
+        text = field if field == target else f"{field}: {target}"
+        if default is not None:
+            text += f" = {default}"
+        names.append(text)
+    return None
+
+
+def _pattern_default(frame, instructions, k, by_offset):
+    """Parse '<pattern> = <default>' at a dup/is_undefined/if_true.
+
+    Shape: dup; is_undefined; if_true Ldef; <pattern>; [goto Lnext;]
+    Ldef: drop; <default>; goto <pattern>; Lnext: ...
+    (When the body is a lone return_undef it sits where the goto
+    would be, before Ldef.) Returns (pattern, default, next_idx,
+    skip_indices) or None. next_idx is where execution continues
+    after the pattern; the default block is not part of it.
+    """
+    if k + 3 >= len(instructions) or instructions[k].name != "dup" \
+            or instructions[k + 1].name != "is_undefined" \
+            or not instructions[k + 2].name.startswith("if_true"):
+        return None
+    p = k + 3
+    parsed = _parse_pattern(frame, instructions, p, by_offset)
+    if parsed is None:
+        return None
+    pattern, end = parsed
+    skip = set(range(k, end))
+    if end < len(instructions) and instructions[end].name.startswith("goto"):
+        next_idx = by_offset.get(instructions[end].operands[0])
+        if next_idx is None:
+            return None
+        skip.add(end)
+    else:
+        next_idx = end
+    def_idx = by_offset.get(instructions[k + 2].operands[0])
+    if def_idx is None or def_idx >= len(instructions) \
+            or instructions[def_idx].name != "drop":
+        return None
+    pattern_offset = instructions[p].offset
+    m = def_idx + 1
+    while m < len(instructions) and not (
+            instructions[m].name.startswith("goto")
+            and instructions[m].operands
+            and instructions[m].operands[0] == pattern_offset):
+        m += 1
+    if m >= len(instructions):
+        return None
+    default = _default_expr_text(frame, instructions, def_idx + 1, m)
+    if default is None:
+        return None
+    skip.update(range(def_idx, m + 1))
+    return pattern, default, next_idx, skip
+
+
 def _param_info(func, resolve_atom):
     """Detect default/rest parameters from the prologue bytecode."""
     instructions = disassemble(func, resolve_atom)
@@ -1577,11 +1773,23 @@ def _param_info(func, resolve_atom):
     patterns = {}
     rest_idx = None
     skip = set()
+    by_offset = {ins.offset: i for i, ins in enumerate(instructions)}
     for idx, ins in enumerate(instructions):
         if ins.name == "rest":
             rest_idx = ins.operands[0]
             nxt = instructions[idx + 1] if idx + 1 < len(instructions) \
                 else None
+            if nxt is not None and nxt.name in ("for_of_start",
+                                                "to_object"):
+                # rest destructuring, possibly with element defaults
+                # or an empty pattern: rest N; <pattern>
+                frame = _Frame(func, resolve_atom)
+                parsed = _parse_pattern(
+                    frame, instructions, idx + 1, by_offset)
+                if parsed is not None:
+                    patterns[rest_idx] = parsed[0]
+                    skip.update(range(idx, parsed[1]))
+                    continue
             if nxt is not None and nxt.name == "for_of_start":
                 # rest destructuring: rest N; for_of_start; ...;
                 # iterator_close -- the pattern is not counted in
@@ -1621,9 +1829,31 @@ def _param_info(func, resolve_atom):
                     continue
             # rest; set_loc; put_arg sequence
             skip.update({idx, idx + 1})
-        if ins.name.startswith("get_arg") and idx + 2 < len(instructions) \
+        if ins.name.startswith("get_arg") and idx + 4 < len(instructions) \
                 and instructions[idx + 1].name == "dup" \
-                and instructions[idx + 2].name == "is_undefined":
+                and instructions[idx + 2].name == "is_undefined" \
+                and instructions[idx + 3].name.startswith("if_true") \
+                and instructions[idx + 4].name in ("to_object",
+                                                   "for_of_start"):
+            # destructuring parameter with a default, e.g.
+            # ({} = eval("1")) => ...: get_argN; dup; is_undefined;
+            # if_true Ldef; <pattern>; goto Lbody; Ldef: drop;
+            # <default>; goto <pattern>; Lbody: ...
+            arg_idx = ins.operands[0]
+            frame = _Frame(func, resolve_atom)
+            parsed = _pattern_default(
+                frame, instructions, idx + 1, by_offset)
+            if parsed is not None:
+                pattern, default, _next_idx, pat_skip = parsed
+                patterns[arg_idx] = pattern
+                defaults[arg_idx] = default
+                skip.add(idx)
+                skip.update(pat_skip)
+                continue
+        if ins.name.startswith("get_arg") and idx + 3 < len(instructions) \
+                and instructions[idx + 1].name == "dup" \
+                and instructions[idx + 2].name == "is_undefined" \
+                and instructions[idx + 3].name.startswith("if_false"):
             # get_argN; dup; is_undefined; if_false L; drop; <default>;
             # set_argN; L: put_loc who
             arg_idx = ins.operands[0]
@@ -1632,9 +1862,9 @@ def _param_info(func, resolve_atom):
             stmts = []
             while j < len(instructions) and not instructions[j].name.startswith("set_arg"):
                 j = _exec_one(frame, instructions, j, 0, stmts)
-            if frame.stack:
+            if j < len(instructions) and frame.stack:
                 defaults[arg_idx] = frame.stack[-1].text
-            skip.update(range(idx, j + 2))  # through set_arg and put_loc
+                skip.update(range(idx, j + 2))  # through set_arg and put_loc
         if ins.name.startswith("get_arg") and idx + 1 < len(instructions):
             arg_idx = ins.operands[0]
             # A destructuring parameter is unnamed in vardefs; a named
@@ -1644,6 +1874,13 @@ def _param_info(func, resolve_atom):
                     func.vardefs[arg_idx].name is not None:
                 continue
             frame = _Frame(func, resolve_atom)
+            if instructions[idx + 1].name in ("for_of_start", "to_object"):
+                parsed = _parse_pattern(
+                    frame, instructions, idx + 1, by_offset)
+                if parsed is not None:
+                    patterns[arg_idx] = parsed[0]
+                    skip.update(range(idx, parsed[1]))
+                    continue
             if instructions[idx + 1].name == "for_of_start":
                 names = []
                 j = idx + 2
@@ -2503,7 +2740,9 @@ def _function_expr(func: Function, resolve_atom, indent: int) -> str:
     seen_args = set()
     for idx in range(func.arg_count):
         name = patterns.get(idx) or (
-            str(func.vardefs[idx].name) if idx < len(func.vardefs)
+            str(func.vardefs[idx].name)
+            if idx < len(func.vardefs)
+            and func.vardefs[idx].name is not None
             else f"arg{idx}")
         if name in seen_args and name != "None" and idx not in patterns:
             n = 2
