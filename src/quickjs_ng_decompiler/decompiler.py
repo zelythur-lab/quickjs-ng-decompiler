@@ -1410,6 +1410,11 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         # statement try: catch Lh; body; drop; goto Lend; Lh: ...
         body_hi = catch_idx
         end_idx = None
+        # linear end of the whole try construct (after the handler /
+        # finally subroutine); a trailing goto to a loop head or an
+        # outer continue target is an abrupt completion, not the
+        # resume point -- resuming there reprocesses the loop forever
+        linear_end = None
         finally_target = None
         # trailing artefacts before handler: drop/goto/undefined/gosub/drop
         k = body_hi
@@ -1457,11 +1462,14 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
                         ck -= 1
                 catch_body = _process(frame, instructions, j + 1, ck,
                                       indent, loops)
+                linear_end = guard + 1 if guard < hi else hi
                 if finally_target is None and end_idx is None:
-                    end_idx = guard + 1 if guard < hi else hi
+                    end_idx = linear_end
             else:
-                catch_body = _process(frame, instructions, j,
-                                      end_idx or hi, indent, loops)
+                catch_body = _process(
+                    frame, instructions, j,
+                    end_idx if end_idx is not None and end_idx > j else hi,
+                    indent, loops)
         finally_stmts = []
         if finally_target is not None:
             fin_idx = by_offset.get(finally_target, hi)
@@ -1470,11 +1478,25 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
                 ret_idx += 1
             finally_stmts = _process(frame, instructions, fin_idx, ret_idx,
                                      indent, loops)
+            linear_end = ret_idx + 1
             if end_idx is None:
-                end_idx = ret_idx + 1
+                end_idx = linear_end
+        if end_idx is not None and end_idx <= i:
+            end_idx = linear_end if linear_end is not None else hi
+        # abrupt-exit artefacts inside the body (drop catch slot;
+        # undefined; gosub finally; drop; goto continue/break) and
+        # the eval completion-value save/restore around the finally
+        # subroutine leave placeholder lines, not source statements
+        try_stmts = [s for s in try_stmts
+                     if "stack underflow" not in s
+                     and s.strip() not in ("undefined;", "<ret>;")]
+        finally_stmts = [s for s in finally_stmts
+                         if "stack underflow" not in s
+                         and s.strip() not in ("undefined;", "<ret>;")]
         catch_body = [s for s in catch_body
                       if "stack underflow" not in s
-                      and s.strip() not in ("undefined;", "return;")]
+                      and s.strip() not in ("undefined;", "return;",
+                                            "<ret>;")]
         catch_body = [s for s in catch_body
                       if not s.strip().startswith("throw /*")]
         for k, stmt in enumerate(catch_body):
