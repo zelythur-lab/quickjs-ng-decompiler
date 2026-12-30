@@ -1198,17 +1198,29 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
 
     # else branch? instruction right before target is goto past it
     else_end_idx = None
+    then_hi = target_idx - 1
     if lo_is_goto(instructions, target_idx - 1, i):
         goto_ins = instructions[target_idx - 1]
         if goto_ins.operands[0] > target:
             else_end_idx = by_offset.get(goto_ins.operands[0], hi)
+        elif goto_ins.operands[0] < target:
+            # then branch ends in a loop whose exit jumps over the
+            # else branch: else runs to that exit target
+            exits = [instructions[k].operands[0]
+                     for k in range(i + 1, target_idx)
+                     if _is_jump(instructions[k].name)
+                     and instructions[k].operands
+                     and instructions[k].operands[0] > target]
+            if exits:
+                else_end_idx = by_offset.get(min(exits), hi)
+                then_hi = target_idx
 
     base_stack = list(frame.stack)
     if else_end_idx is not None:
         # clamp to this block: a jump past hi leaves the block, the
         # code beyond hi belongs to an outer context
         then_stmts = _process(frame, instructions, i + 1,
-                              min(target_idx - 1, hi), indent, loops)
+                              min(then_hi, hi), indent, loops)
         then_stack = list(frame.stack)
         frame.stack = list(base_stack)
         else_stmts = _process(frame, instructions, min(target_idx, hi),
@@ -1252,9 +1264,15 @@ def lo_is_goto(instructions, idx, after):
 def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
                   loops, statements, by_offset):
     head_offset = instructions[head_idx].offset
-    back_idx = max(back_gotos)
+    # a nested loop whose exit jumps straight to this head adds a
+    # conditional back jump that is not this loop's tail; the tail
+    # is the last unconditional goto back, when one exists
+    goto_backs = [idx for idx in back_gotos
+                  if instructions[idx].name.startswith("goto")]
+    back_idx = max(goto_backs) if goto_backs else max(back_gotos)
     # do-while: backward conditional jump at the tail
-    if instructions[back_idx].name.startswith(("if_true", "if_false")):
+    if not goto_backs and \
+            instructions[back_idx].name.startswith(("if_true", "if_false")):
         end_offset = instructions[back_idx].offset + instructions[back_idx].size
         loop_ctx = {"head": head_offset, "end": end_offset,
                     "continue": head_offset}
@@ -1274,8 +1292,10 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
     cond_jump_idx = None
     for idx in range(head_idx, back_idx):
         ins = instructions[idx]
-        if ins.name.startswith(("if_false", "if_true")) and \
-                ins.operands[0] > instructions[back_idx].offset:
+        if ins.name.startswith(("if_false", "if_true")) and (
+                ins.operands[0] > instructions[back_idx].offset
+                # exit straight to an outer loop head
+                or ins.operands[0] < head_offset):
             cond_jump_idx = idx
             break
     if cond_jump_idx is None:
@@ -1290,7 +1310,8 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
 
     cond_jump = instructions[cond_jump_idx]
     end_offset = cond_jump.operands[0]
-    end_idx = by_offset.get(end_offset, hi)
+    end_idx = by_offset.get(end_offset, hi) \
+        if end_offset > instructions[back_idx].offset else back_idx + 1
 
     # evaluate condition expression
     _process(frame, instructions, head_idx, cond_jump_idx, indent, loops)
@@ -1301,25 +1322,51 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
         cond_text = cond.text
 
     body_lo = cond_jump_idx + 1
+    # body runs to the exit; only a tail goto back to the head is
+    # excluded (a nested loop exit may jump to the head instead)
+    body_end = end_idx
+    if end_idx > body_lo and instructions[end_idx - 1].name.startswith("goto") \
+            and instructions[end_idx - 1].operands \
+            and instructions[end_idx - 1].operands[0] == head_offset:
+        body_end = end_idx - 1
+    elif any(_is_jump(instructions[k].name) and instructions[k].operands
+             and instructions[back_idx].offset < instructions[k].operands[0]
+             < end_offset
+             for k in range(head_idx)):
+        # code between the tail goto and the exit is jumped into
+        # from before the loop (an else branch), not loop body
+        body_end = back_idx
     # continue target: a jump inside the body landing in its tail;
     # the tail from there to the backward goto is the increment
     continue_offset = None
-    for idx in range(body_lo, back_idx):
+    for idx in range(body_lo, body_end):
         ins = instructions[idx]
         # yield guard (yield; if_false L; [await;] return_async; L: drop)
         # jumps into the tail but is not a continue: L is the drop of the
         # sent value, the increment (if any) starts after it
         if ins.name.startswith("if_false") and idx > body_lo \
                 and instructions[idx - 1].name == "yield" \
-                and idx + 1 < back_idx and (
+                and idx + 1 < body_end and (
                     instructions[idx + 1].name == "return_async"
                     or (instructions[idx + 1].name == "await"
-                        and idx + 2 < back_idx
+                        and idx + 2 < body_end
                         and instructions[idx + 2].name == "return_async")):
+            continue
+        # assignment destructuring jumps into the tail but is not a
+        # continue: entry goto lands on the source block, tail goto
+        # lands on the drop of the assignment result
+        if ins.name.startswith("goto") and idx + 2 < body_end and \
+                instructions[idx + 1].name == "dup" and \
+                instructions[idx + 2].name in ("to_object", "for_of_start"):
+            continue
+        if ins.name.startswith("goto") and idx >= 2 and \
+                instructions[idx - 1].name == "drop" and \
+                (instructions[idx - 2].name.startswith("put_")
+                 or instructions[idx - 2].name == "iterator_close"):
             continue
         if _is_jump(ins.name) and ins.operands:
             t = ins.operands[0]
-            if instructions[body_lo].offset < t < instructions[back_idx].offset \
+            if instructions[body_lo].offset < t < instructions[body_end].offset \
                     and t != head_offset:
                 # candidate only if it is past the body's own statements:
                 # take the smallest such target that other jumps also use
@@ -1328,7 +1375,26 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
                     # is followed by more body code, not just increment+goto;
                     # heuristic: increment region is short (<= 6 instructions)
                     t_idx = by_offset.get(t)
-                    if t_idx is not None and back_idx - t_idx <= 6:
+                    # an else/ternary branch starts right after a goto
+                    # that jumps over it; a real increment does not
+                    is_else = t_idx is not None and t_idx > body_lo and \
+                        instructions[t_idx - 1].name.startswith("goto") \
+                        and instructions[t_idx - 1].operands \
+                        and instructions[t_idx - 1].operands[0] > t
+                    if t_idx is not None and not is_else \
+                            and body_end - t_idx <= 6 and not any(
+                                _is_jump(instructions[k].name)
+                                for k in range(t_idx, body_end)) and (
+                            # a real increment region self-increments,
+                            # or a plain goto (continue) lands on it;
+                            # an else branch at the tail does neither
+                            any(instructions[k].name in (
+                                "inc_loc", "dec_loc", "post_inc", "post_dec")
+                                for k in range(t_idx, body_end))
+                            or any(instructions[k].name.startswith("goto")
+                                   and instructions[k].operands
+                                   and instructions[k].operands[0] == t
+                                   for k in range(body_lo, body_end))):
                         continue_offset = t
     tail_increment = False
     if continue_offset is None:
@@ -1337,15 +1403,15 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
         has_continue = any(
             _is_jump(instructions[k].name) and instructions[k].operands
             and instructions[k].operands[0] == head_offset
-            for k in range(body_lo, back_idx)
+            for k in range(body_lo, body_end)
         )
-        tail = instructions[max(body_lo, back_idx - 4):back_idx]
+        tail = instructions[max(body_lo, body_end - 4):body_end]
         if not has_continue and len(tail) == 4 \
                 and tail[1].name in ("post_inc", "post_dec") \
                 and tail[2].name.startswith("put_") and tail[3].name == "drop":
             continue_offset = tail[0].offset
             tail_increment = True
-    body_hi = by_offset[continue_offset] if continue_offset else back_idx
+    body_hi = by_offset[continue_offset] if continue_offset else body_end
 
     loop_ctx = {"head": head_offset, "end": end_offset,
                 "continue": continue_offset or head_offset}
@@ -1354,7 +1420,7 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
 
     increment_stmts = []
     if continue_offset:
-        increment_stmts = _process(frame, instructions, body_hi, back_idx,
+        increment_stmts = _process(frame, instructions, body_hi, body_end,
                                    indent, loops + [loop_ctx])
         increment_stmts = [s for s in increment_stmts
                            if "/* goto" not in s
@@ -1369,10 +1435,16 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
         if re.match(rf"(let|var|const) {re.escape(var)} = ", prev) or \
                 re.match(rf"{re.escape(var)} = ", prev):
             init = prev.rstrip(";")
-    if init is not None and len(increment_stmts) == 1 and not tail_increment:
-        statements.pop()
+    # a continue in the body must run the increment: while form
+    # with the increment at the body tail would skip it, so use
+    # for form whenever the body continues
+    body_continues = any("continue;" in s for s in body)
+    if len(increment_stmts) == 1 and not tail_increment and (
+            init is not None or body_continues):
+        if init is not None:
+            statements.pop()
         inc = increment_stmts[0].rstrip(";")
-        statements.append(f"for ({init}; {cond_text}; {inc}) {{")
+        statements.append(f"for ({init or ''}; {cond_text}; {inc}) {{")
         statements.extend("  " + s for s in body)
         statements.append("}")
     elif increment_stmts:
@@ -1567,6 +1639,19 @@ def _function_source(func: Function, resolve_atom, indent: int,
             continue
         filtered.append(stmt)
     statements = filtered
+    # top-level var without initializer never gets a put at this
+    # level; emit its declaration or recompilation turns it into an
+    # undeclared global with a different bytecode shape
+    missing_vars = [
+        name for name, kind in (declared or {}).items()
+        if kind == "var" and name not in frame.local_declared
+        and not any(s.startswith((f"function {name}(",
+                                  f"async function {name}(",
+                                  f"function* {name}("))
+                    for s in statements)
+    ]
+    if missing_vars:
+        statements = [f"var {name};" for name in missing_vars] + statements
     # function declarations hoist; emit them first for stability
     decls = [s for s in statements if s.startswith(
         ("function ", "async function ", "function* "))]
@@ -2259,6 +2344,13 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
     if name.startswith("put_var_ref") and target in frame.declared \
             and target not in frame.local_declared:
         frame.local_declared.add(target)
+        if frame.declared[target] == "var" and value.func is not None \
+                and str(value.func.name) == target \
+                and value.text.startswith(
+                    ("function ", "function* ", "async function")):
+            # a function declaration stored into its var-like binding
+            frame.statements.append(value.text.rstrip(";"))
+            return
         frame.statements.append(
             f"{frame.declared[target]} {target} = {value.text};")
         return
@@ -2374,10 +2466,13 @@ def decompile(root, resolve_atom) -> str:
             else:
                 lines.append(f"import {{ {import_name} }} from {source};")
         exported_names = [str(e[-1]) for e in root.exports]
+        import_idx = {var_idx for var_idx, _, _ in root.imports}
         declared = {
-            str(cv.name): ("const" if cv.is_const else "let")
-            for cv in root.func.closure_vars
-            if not str(cv.name).startswith("<")
+            str(cv.name): ("const" if cv.is_const
+                           else "let" if cv.is_lexical else "var")
+            for idx, cv in enumerate(root.func.closure_vars)
+            if idx not in import_idx
+            and not str(cv.name).startswith("<")
         }
         lines.extend(_function_source(root.func, resolve_atom, 0,
                                       exports=exported_names,
