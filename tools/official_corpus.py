@@ -18,23 +18,32 @@ import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
 from quickjs_ng_decompiler.decompiler import decompile  # noqa: E402
-from quickjs_ng_decompiler.parser import Reader, parse  # noqa: E402
+from quickjs_ng_decompiler.parser import Module, Reader, parse  # noqa: E402
 
 BAD = ("unsupported:", "stack underflow", "/* goto", "/* switch */")
 
 
-def recover(qjsc, src_path, tmp, tag):
+def recover(qjsc, src_path, tmp, tag, force_module=None):
     qbc = pathlib.Path(tmp) / f"{tag}.qbc"
     text = pathlib.Path(src_path).read_text(errors="ignore")
     module = any(line.startswith(("import ", "export "))
                  for line in text.splitlines())
+    if force_module is True:
+        mode = ["-m"]
+    elif force_module is False:
+        # recompile recovered code in the same mode as the original:
+        # qjsc autodetect would flip a sloppy script whose recovered
+        # form happens to be strict-compatible into a module
+        mode = ["-C"]
+    else:
+        mode = ["-m"] if module else []
     proc = subprocess.run(
-        [qjsc, "-b"] + (["-m"] if module else []) +
+        [qjsc, "-b"] + mode +
         ["-s", "-s", "-o", str(qbc), str(src_path)],
         capture_output=True, text=True)
     if proc.returncode != 0:
         first = (proc.stderr.strip().splitlines() or [""])[0]
-        return None, f"qjsc cannot compile: {first}"
+        return None, f"qjsc cannot compile: {first}", None
     try:
         data = qbc.read_bytes()
         parsed = parse(data)
@@ -42,8 +51,8 @@ def recover(qjsc, src_path, tmp, tag):
         reader.atoms = parsed.atoms
         out = decompile(parsed.root, reader.resolve_atom_index)
     except Exception as exc:  # decompiler crash is a failure, not a skip
-        return None, f"crash: {type(exc).__name__}: {exc}"
-    return out, None
+        return None, f"crash: {type(exc).__name__}: {exc}", None
+    return out, None, isinstance(parsed.root, Module)
 
 
 def main():
@@ -57,7 +66,7 @@ def main():
         for dep in tests.glob("*.js"):
             (pathlib.Path(tmp) / dep.name).write_bytes(dep.read_bytes())
         for f in files:
-            first, err = recover(qjsc, f, tmp, "a")
+            first, err, is_module = recover(qjsc, f, tmp, "a")
             if err and err.startswith("qjsc cannot compile"):
                 skipped += 1
                 continue
@@ -66,7 +75,8 @@ def main():
                 continue
             recovered = pathlib.Path(tmp) / "recovered.js"
             recovered.write_text(first)
-            second, err = recover(qjsc, recovered, tmp, "b")
+            second, err, _ = recover(qjsc, recovered, tmp, "b",
+                                     force_module=is_module)
             if err:
                 failures.append((f.name, f"recovered does not compile: {err}"))
             elif any(b in first for b in BAD):
