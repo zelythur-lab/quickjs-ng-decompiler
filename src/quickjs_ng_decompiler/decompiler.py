@@ -1054,6 +1054,12 @@ def _param_info(func, resolve_atom):
             skip.update(range(idx, j + 2))  # through set_arg and put_loc
         if ins.name.startswith("get_arg") and idx + 1 < len(instructions):
             arg_idx = ins.operands[0]
+            # A destructuring parameter is unnamed in vardefs; a named
+            # arg followed by for_of_start/to_object in the body (e.g.
+            # `for (const x of xs)`) is ordinary code, not a pattern.
+            if arg_idx < len(func.vardefs) and \
+                    func.vardefs[arg_idx].name is not None:
+                continue
             frame = _Frame(func, resolve_atom)
             if instructions[idx + 1].name == "for_of_start":
                 names = []
@@ -1532,9 +1538,12 @@ def _exec_one(frame, instructions, i, indent, statements):
         pass  # key, func stay on stack
     elif name in ("get_array_el2", "to_propkey2"):
         key = frame.pop(); obj = frame.pop()
-        frame.stack.append(obj); frame.stack.append(key)
+        frame.stack.append(obj)
         if name == "get_array_el2":
-            frame.stack.append(Expr(f"{obj.text}[{key.text}]"))
+            # obj prop -> obj value (2 in, 2 out)
+            frame.stack.append(Expr(f"{obj.text}[{key.text}]", 18))
+        else:
+            frame.stack.append(key)
     elif name in ("check_object", "set_home_object"):
         pass
     elif name == "dup2":
