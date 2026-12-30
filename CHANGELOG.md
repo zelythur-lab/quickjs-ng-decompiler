@@ -2,8 +2,11 @@
 
 ## 1.19.0
 
-- Official corpus baseline rises 111/123 -> 117/123 (test_loop
-  and bug1908 pass).
+- Official corpus baseline rises 111/123 -> 119/123 (test_loop,
+  bug1908 and bug1355 pass).
+- Explicit `return undefined;` in a branch is no longer dropped;
+  it compiles to get_var 'undefined', unlike the synthetic
+  `undefined` opcode before a tail return.
 - Destructuring parameters with defaults recover, including empty
   patterns that bind no name (({} = eval("1")) => ..., rest
   (...[{} = ...])); the default block no longer swallows the body.

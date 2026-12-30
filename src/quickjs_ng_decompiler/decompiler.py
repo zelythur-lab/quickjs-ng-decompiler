@@ -41,6 +41,7 @@ class Expr:
     func: object = None  # Function object for function expressions
     template: bool = False  # came from to_propkey (template literal part)
     global_eval: bool = False  # bare global `eval` loaded by get_var
+    explicit_undef: bool = False  # source `undefined`, not the opcode
 
     def wrap(self, min_prec: int) -> str:
         return f"({self.text})" if self.prec < min_prec else self.text
@@ -2160,7 +2161,8 @@ def _exec_one(frame, instructions, i, indent, statements):
     elif name in ("get_var", "get_var_undef"):
         frame.stack.append(Expr(
             str(ops[0]),
-            global_eval=(name == "get_var" and str(ops[0]) == "eval")))
+            global_eval=(name == "get_var" and str(ops[0]) == "eval"),
+            explicit_undef=(str(ops[0]) == "undefined")))
     elif name.startswith(("put_arg", "put_loc", "put_var_ref")) or name in (
         "put_var", "put_var_init",
     ):
@@ -2304,8 +2306,14 @@ def _exec_one(frame, instructions, i, indent, statements):
             frame.statements.append(f"{text};")
     elif name in ("return", "return_async"):
         value = frame.pop()
-        if func.name != "<eval>" and value.text not in (
-                "undefined", "/* stack underflow */"):
+        # `return undefined;` compiles to get_var 'undefined'; return,
+        # not return_undef -- suppressing it drops an early return in
+        # a branch (bug1355 getter).  The synthetic `undefined` opcode
+        # before a tail return_async stays suppressed: emitting it
+        # recompiles to `return await undefined` in async generators.
+        if func.name != "<eval>" and \
+                value.text != "/* stack underflow */" and \
+                (value.text != "undefined" or value.explicit_undef):
             frame.statements.append(f"return {value.text};")
     elif name == "return_undef":
         if frame.stack and frame.stack[-1].text not in (
