@@ -845,7 +845,26 @@ def _process(frame, instructions, lo, hi, indent, loops):
             member_idx = by_offset.get(instructions[i + 2].operands[0], hi)
             end_idx = by_offset.get(instructions[i + 5].operands[0], hi)
             obj = frame.stack[-1] if frame.stack else Expr("/* ? */")
-            _process(frame, instructions, member_idx, end_idx, indent, loops)
+            # delete a?.b.c: member branch ends goto past the null
+            # branch's drop; push_true.  (a?.b)(): member branch
+            # (get_field2) ends goto past the null branch's extra
+            # undefined (the this slot for the following call_method)
+            member_end, join_idx, chain_kind = end_idx, end_idx, None
+            if member_idx < end_idx and \
+                    instructions[end_idx - 1].name.startswith("goto"):
+                target = by_offset.get(
+                    instructions[end_idx - 1].operands[0], hi)
+                if target == end_idx + 2 and end_idx + 1 < hi and \
+                        instructions[end_idx].name == "drop" and \
+                        instructions[end_idx + 1].name == "push_true":
+                    member_end, join_idx, chain_kind = \
+                        end_idx - 1, target, "delete"
+                elif target == end_idx + 1 and end_idx < hi and \
+                        instructions[end_idx].name == "undefined":
+                    member_end, join_idx, chain_kind = \
+                        end_idx - 1, target, "call"
+            _process(frame, instructions, member_idx, member_end,
+                     indent, loops)
             result = frame.pop()
             text = result.text
             if text.startswith(obj.text + "."):
@@ -860,8 +879,13 @@ def _process(frame, instructions, lo, hi, indent, loops):
                     text[len("delete " + obj.text):]
             else:
                 text = f"{obj.text}?.({text})"
-            frame.stack.append(Expr(text, 18))
-            i = end_idx
+            if chain_kind == "call":
+                frame.pop()  # this slot left by get_field2
+                frame.stack.append(Expr("undefined"))
+                frame.stack.append(Expr(f"({text})", 18))
+            else:
+                frame.stack.append(Expr(text, 18))
+            i = join_idx
             continue
 
         # destructuring: undefined; dup; is_undefined; if_true Ldef; ...
@@ -895,6 +919,35 @@ def _process(frame, instructions, lo, hi, indent, loops):
                                         loops, statements, by_offset)
                 if nxt_i is not None:
                     i = nxt_i
+                    continue
+
+        # static fields initializer: dup; fclosure <init>;
+        # set_home_object; call_method 0; drop, class on stack top.
+        # The init body is this.x = <expr>; per static field.
+        if ins.name == "dup" and i + 4 < hi and \
+                instructions[i + 1].name in ("fclosure", "fclosure8") and \
+                instructions[i + 2].name == "set_home_object" and \
+                instructions[i + 3].name == "call_method" and \
+                instructions[i + 3].operands[0] == 0 and \
+                instructions[i + 4].name == "drop" and \
+                frame.stack and frame.stack[-1].text.startswith("class ") \
+                and frame.stack[-1].props is not None:
+            cls = frame.stack[-1]
+            cpool = frame.func.cpool
+            init = cpool[instructions[i + 1].operands[0]] \
+                if instructions[i + 1].operands[0] < len(cpool) else None
+            if init is not None and hasattr(init, "bytecode"):
+                body = _function_source(init, frame.resolve_atom, 0)
+                lines = [b.strip() for b in body
+                         if b.strip() not in ('"use strict";', "this;")]
+                if lines and all(t.startswith(("this.", "this["))
+                                 for t in lines):
+                    for t in lines:
+                        field = t[5:] if t.startswith("this.") else t[4:]
+                        cls.props.insert(len(cls.props) - 1,
+                                         "static " + field)
+                    _refresh_class_text(frame, cls)
+                    i += 5
                     continue
 
         # class fields initializer call inside constructor: skip it
@@ -2370,6 +2423,24 @@ def _exec_one(frame, instructions, i, indent, statements):
     name, ops = ins.name, ins.operands
     nxt = instructions[i + 1] if i + 1 < len(instructions) else None
 
+    # assignment to the immutable function-name binding (sloppy):
+    # <value>; dup; drop, leaving the value as assignment result
+    if name == "dup" and nxt is not None and nxt.name == "drop":
+        fname = None
+        for vd in func.vardefs:
+            if vd.var_kind == 4:
+                fname = str(vd.name)
+                break
+        if fname is None:
+            for cv in func.closure_vars:
+                if cv.var_kind == 4:
+                    fname = str(cv.name)
+                    break
+        if fname is not None:
+            value = frame.pop()
+            frame.stack.append(Expr(f"{fname} = {value.text}", 2))
+            return i + 2
+
     # assignment pattern: dup; put_X; drop  ->  X = expr;
     if (
         name == "dup" and nxt is not None
@@ -2568,6 +2639,15 @@ def _exec_one(frame, instructions, i, indent, statements):
                 "post_inc", "post_dec", "inc", "dec"):
             frame.statements.append(f"{target} = {value.text};")
             frame.stack.append(Expr(target))
+        elif value.text == "this" and (
+                (name.startswith("set_var_ref")
+                 and ops[0] < len(func.closure_vars)
+                 and func.closure_vars[ops[0]].is_const)
+                or (name.startswith("set_loc")
+                    and frame.loc_is_const(ops[0]))):
+            # class-name binding initialized to this in a static
+            # fields initializer; not a source-level assignment
+            frame.stack.append(value)
         elif target is not None and value.text in (
                 f"++{target}", f"--{target}"):
             # r = ++a: the set_ is part of the ++ itself
@@ -2620,7 +2700,11 @@ def _exec_one(frame, instructions, i, indent, statements):
                     m for m in obj.props if isinstance(m, str)) + "}"
             frame.stack.append(obj)
         else:
-            frame.stack.append(Expr(f"/* define_field {ops[0]} */"))
+            key = str(ops[0])
+            member = f"{obj.wrap(18)}.{key}" if IDENT.match(key) \
+                else f"{obj.wrap(18)}[{json.dumps(key)}]"
+            frame.statements.append(f"{member} = {value.text};")
+            frame.stack.append(obj)
     elif name == "array_from":
         items = frame.pop_n(ops[0])
         frame.stack.append(Expr(
@@ -3135,7 +3219,8 @@ def _emit_put(frame: _Frame, ins, value: Expr) -> None:
         return
     if target.startswith(("<", "#")) or "." in target:
         return
-    if value.text.startswith("function ") and name.startswith("put_var_ref"):
+    if value.text.startswith("function ") and name.startswith("put_var_ref") \
+            and target in frame.declared:
         frame.statements.append(value.text)
         return
     if name.startswith("put_var_ref") and target in frame.declared \
