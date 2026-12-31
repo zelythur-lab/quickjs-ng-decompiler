@@ -257,6 +257,19 @@ def _is_jump(name: str) -> bool:
     return name.startswith(("if_false", "if_true", "goto"))
 
 
+def _is_abrupt_target(loops, target) -> bool:
+    """True when a goto to target is a break/continue of the innermost
+    loop (or switch), not a structural jump over an else branch or a
+    try/catch normal exit.  Such a goto must stay in the recovered
+    body or the break/continue is silently lost."""
+    if not loops or target is None:
+        return False
+    ctx = loops[-1]
+    return target in (ctx.get("end"), ctx.get("head"),
+                      ctx.get("continue"), ctx.get("switch_end")) \
+        and target not in (None, -1, -2)
+
+
 def _scope_get_name(frame, ins):
     """Name of a get_loc/get_arg/get_var_ref, or None for other ops."""
     if ins.name.startswith("get_loc") and ins.name != "get_loc0_loc1":
@@ -1416,22 +1429,96 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
         # resume point -- resuming there reprocesses the loop forever
         linear_end = None
         finally_target = None
+
+        def _construct_end_idx():
+            """Index just past the handler/finally subroutine."""
+            fin = None
+            guard_idx = None
+            j = catch_idx
+            if j < len(instructions) and instructions[j].name == "gosub":
+                fin = instructions[j].operands[0]
+            else:
+                if j < len(instructions) and (
+                        instructions[j].name.startswith("put_loc")
+                        or instructions[j].name == "drop"):
+                    j += 1
+                if j < len(instructions) \
+                        and instructions[j].name == "catch":
+                    guard_idx = by_offset.get(
+                        instructions[j].operands[0])
+                    if guard_idx is not None \
+                            and guard_idx < len(instructions) \
+                            and instructions[guard_idx].name == "gosub":
+                        fin = instructions[guard_idx].operands[0]
+            if fin is not None:
+                r = by_offset.get(fin)
+                if r is None:
+                    return None
+                while r < len(instructions) \
+                        and instructions[r].name != "ret":
+                    r += 1
+                return r + 1
+            if guard_idx is not None:
+                return guard_idx + 1
+            return None
+
+        def _is_tail_exit(target):
+            """A goto to the loop head/continue target is the try's
+            normal exit (not a continue) when the construct sits at
+            the loop tail: what follows it is the increment, the
+            next/condition evaluation, or the tail goto to the head.
+            Keeping it would add a spurious continue; dropping a
+            real continue there is equivalent, since normal
+            completion reaches the same place."""
+            if not loops:
+                return False
+            ctx = loops[-1]
+            if target not in (ctx.get("head"), ctx.get("continue"),
+                              ctx.get("switch_end")):
+                return False
+            end = _construct_end_idx()
+            if end is None or end >= len(instructions):
+                return False
+            nxt = instructions[end]
+            if nxt.offset in (ctx.get("continue"),
+                              ctx.get("switch_end")):
+                return True
+            return nxt.name.startswith("goto") and bool(nxt.operands) \
+                and nxt.operands[0] in (ctx.get("head"),
+                                        ctx.get("continue"),
+                                        ctx.get("switch_end"))
+
         # trailing artefacts before handler: drop/goto/undefined/gosub/drop
         k = body_hi
         if k > i + 1 and instructions[k - 1].name == "return_undef":
             k -= 1
-        if k > i + 1 and instructions[k - 1].name.startswith("goto"):
-            end_idx = by_offset.get(instructions[k - 1].operands[0], hi)
-            k -= 1
-        if k > i + 1 and instructions[k - 1].name == "drop":
-            k -= 1  # catch slot
-        if k > i + 1 and instructions[k - 1].name == "gosub":
-            finally_target = instructions[k - 1].operands[0]
-            k -= 1
-            if k > i + 1 and instructions[k - 1].name == "undefined":
+        if k > i + 1 and instructions[k - 1].name.startswith("goto") \
+                and _is_abrupt_target(loops,
+                                      instructions[k - 1].operands[0]) \
+                and not _is_tail_exit(instructions[k - 1].operands[0]):
+            # body ends in break/continue (drop; undefined; gosub
+            # finally; drop; goto loop end/head/continue): keep the
+            # whole sequence in the body so the goto recovers as
+            # break/continue, and resume after the handler instead
+            # of at the goto target.  A normal exit to the same
+            # target (try last in the loop body) recovers as an
+            # explicit continue/break, which is equivalent.
+            for m in range(max(i + 1, k - 5), k):
+                if instructions[m].name == "gosub":
+                    finally_target = instructions[m].operands[0]
+        else:
+            if k > i + 1 and instructions[k - 1].name.startswith("goto"):
+                end_idx = by_offset.get(instructions[k - 1].operands[0], hi)
                 k -= 1
             if k > i + 1 and instructions[k - 1].name == "drop":
+                k -= 1  # catch slot
+            if k > i + 1 and instructions[k - 1].name == "gosub":
+                finally_target = instructions[k - 1].operands[0]
                 k -= 1
+                if k > i + 1 and instructions[k - 1].name == "undefined":
+                    k -= 1
+                if k > i + 1 and instructions[k - 1].name == "drop":
+                    k -= 1
         try_stmts = _process(frame, instructions, i + 1, k, indent, loops)
         j = catch_idx
         catch_var = None
@@ -1450,16 +1537,28 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
             if j < hi and instructions[j].name == "catch":
                 guard = by_offset.get(instructions[j].operands[0], hi)
                 ck = guard
-                if ck > j + 1 and instructions[ck - 1].name.startswith("goto"):
-                    end_idx = by_offset.get(instructions[ck - 1].operands[0], hi)
-                    ck -= 1
-                if ck > j + 1 and instructions[ck - 1].name == "drop":
-                    ck -= 1
-                if ck > j + 1 and instructions[ck - 1].name == "gosub":
-                    finally_target = instructions[ck - 1].operands[0]
-                    ck -= 1
-                    if ck > j + 1 and instructions[ck - 1].name == "undefined":
+                if ck > j + 1 and instructions[ck - 1].name.startswith("goto") \
+                        and _is_abrupt_target(
+                            loops, instructions[ck - 1].operands[0]) \
+                        and not _is_tail_exit(
+                            instructions[ck - 1].operands[0]):
+                    # catch body ends in break/continue: keep the
+                    # exit sequence (see the try-body case above)
+                    for m in range(max(j + 1, ck - 5), ck):
+                        if instructions[m].name == "gosub":
+                            finally_target = instructions[m].operands[0]
+                else:
+                    if ck > j + 1 and instructions[ck - 1].name.startswith("goto"):
+                        end_idx = by_offset.get(
+                            instructions[ck - 1].operands[0], hi)
                         ck -= 1
+                    if ck > j + 1 and instructions[ck - 1].name == "drop":
+                        ck -= 1
+                    if ck > j + 1 and instructions[ck - 1].name == "gosub":
+                        finally_target = instructions[ck - 1].operands[0]
+                        ck -= 1
+                        if ck > j + 1 and instructions[ck - 1].name == "undefined":
+                            ck -= 1
                 catch_body = _process(frame, instructions, j + 1, ck,
                                       indent, loops)
                 linear_end = guard + 1 if guard < hi else hi
@@ -1483,6 +1582,8 @@ def _process_try(frame, instructions, i, hi, indent, loops, statements,
                 end_idx = linear_end
         if end_idx is not None and end_idx <= i:
             end_idx = linear_end if linear_end is not None else hi
+        if end_idx is None and linear_end is not None:
+            end_idx = linear_end
         # abrupt-exit artefacts inside the body (drop catch slot;
         # undefined; gosub finally; drop; goto continue/break) and
         # the eval completion-value save/restore around the finally
@@ -1679,7 +1780,28 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
     then_hi = target_idx - 1
     if lo_is_goto(instructions, target_idx - 1, i):
         goto_ins = instructions[target_idx - 1]
-        if goto_ins.operands[0] > target:
+        # A goto to the loop end / continue target here can be the
+        # then branch ending in break/continue (possibly through a
+        # finally gosub: drop; goto), not a jump over an else
+        # branch; treating it as else-skip drops the break/continue.
+        # But a ternary then branch also ends in a goto to its join
+        # point, which loop-tail detection may mistake for the
+        # continue target.  The two differ in what precedes the
+        # goto: a statement branch ends in drop / <ret> completion
+        # / a declaration put, a value branch ends in the value
+        # itself (an assignment value has a dup before its put).
+        prev = instructions[target_idx - 2] if target_idx >= 2 else None
+        prev2 = instructions[target_idx - 3] if target_idx >= 3 else None
+        abrupt_stmt = prev is not None and (
+            prev.name in ("drop", "iterator_close", "close_loc",
+                          "define_func")
+            or prev.comment == "<ret>"
+            or prev.name.startswith(("goto", "if_false", "if_true"))
+            or (prev.name.startswith("put_")
+                and (prev2 is None or prev2.name != "dup")))
+        if goto_ins.operands[0] > target and not (
+                abrupt_stmt and _is_abrupt_target(
+                    loops, goto_ins.operands[0])):
             else_end_idx = by_offset.get(goto_ins.operands[0], hi)
         elif goto_ins.operands[0] < target:
             # then branch ends in a loop whose exit jumps over the
@@ -1764,8 +1886,28 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
     if not goto_backs and \
             instructions[back_idx].name.startswith(("if_true", "if_false")):
         end_offset = instructions[back_idx].offset + instructions[back_idx].size
+        # continue jumps to the condition evaluation at the tail,
+        # not the head.  An abrupt exit (drop catch slot;
+        # [undefined; gosub finally; drop;] goto <cond>) reveals
+        # where the condition starts; without one, plain continue
+        # already recovers through the conditional-jump shape and
+        # the head default is harmless.
+        continue_offset = head_offset
+        for idx in range(head_idx, back_idx):
+            ins = instructions[idx]
+            if not ins.name.startswith("goto") or not ins.operands \
+                    or idx == head_idx \
+                    or instructions[idx - 1].name != "drop":
+                continue
+            t_idx = by_offset.get(ins.operands[0])
+            if t_idx is not None and head_idx < t_idx < back_idx \
+                    and back_idx - t_idx <= 8 and not any(
+                        _is_jump(instructions[k].name)
+                        for k in range(t_idx, back_idx)):
+                continue_offset = ins.operands[0]
+                break
         loop_ctx = {"head": head_offset, "end": end_offset,
-                    "continue": head_offset}
+                    "continue": continue_offset}
         body = _process(frame, instructions, head_idx, back_idx, indent,
                         loops + [loop_ctx])
         cond = frame.pop()
