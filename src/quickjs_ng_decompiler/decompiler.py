@@ -518,6 +518,122 @@ def _array_pattern_names(frame, instructions, j, hi, indent, loops,
     return names, j
 
 
+
+def _assign_destructure(frame, instructions, pat_idx, src_idx, hi,
+                        indent, loops, statements, by_offset):
+    """Recover an assignment destructuring pattern block.
+
+    Layout: Lpat: dup; for_of_start/to_object; <pattern>; goto Lafter;
+    Lsrc: <src>; goto Lpat; Lafter: ...
+    src_idx is the source block start, or None when the entry goto
+    was merged into a preceding jump and the source block simply
+    follows the pattern's continuation goto.  Returns the next index
+    to process, or None when this is not such a pattern.
+    """
+    pat_offset = instructions[pat_idx].offset
+    if src_idx is None and not any(
+            instructions[k].name.startswith("goto")
+            and instructions[k].operands
+            and instructions[k].operands[0] == pat_offset
+            for k in range(pat_idx + 1, hi)):
+        return None
+    if instructions[pat_idx + 1].name == "to_object":
+        names = []
+        j = pat_idx + 2
+        if j < hi and instructions[j].name == "object":
+            # rest element: excluded-keys object built first:
+            # object; (null; define_field 'x')*; swap; <fields>;
+            # object; copy_data_properties; put rest
+            j += 1
+            while j + 1 < hi and instructions[j].name == "null" and \
+                    instructions[j + 1].name == "define_field":
+                j += 2
+            if j < hi and instructions[j].name == "swap":
+                j += 1
+        while j + 2 < hi and instructions[j].name == "dup" and \
+                instructions[j + 1].name.startswith("get_field"):
+            field = str(instructions[j + 1].operands[0])
+            target = _put_target(frame, instructions[j + 2])
+            names.append(field if field == target
+                         else f"{field}: {target}")
+            j += 3
+        if j + 2 < hi and instructions[j].name == "object" and \
+                instructions[j + 1].name == "copy_data_properties":
+            target = _put_target(frame, instructions[j + 2])
+            if target:
+                names.append(f"...{target}")
+                j += 3
+        k = j
+    else:
+        names, j = _array_pattern_names(
+            frame, instructions, pat_idx + 2, hi, indent, loops,
+            by_offset)
+        k = j + 1  # past iterator_close
+    if not names:
+        return None
+    while k < hi and instructions[k].name == "drop":
+        k += 1
+    if src_idx is None:
+        # source block follows the pattern continuation goto
+        if k >= hi or not instructions[k].name.startswith("goto"):
+            return None
+        src_idx = k + 1
+    # source block ends in a goto back to the pattern; a conditional
+    # source (ternary) has one such goto per branch, so extend past
+    # conditional targets that land beyond the first branch end
+    def goto_pat_from(start):
+        for m in range(start, len(instructions)):
+            if instructions[m].name.startswith("goto") and \
+                    instructions[m].operands and \
+                    instructions[m].operands[0] == pat_offset:
+                return m
+        return None
+
+    src_end = goto_pat_from(src_idx)
+    if src_end is None:
+        return None
+    changed = True
+    while changed:
+        changed = False
+        for m in range(src_idx, src_end):
+            ins = instructions[m]
+            if ins.name.startswith(("if_false", "if_true")) and \
+                    ins.operands:
+                t_idx = by_offset.get(ins.operands[0])
+                if t_idx is not None and t_idx > src_end:
+                    nxt_end = goto_pat_from(t_idx)
+                    if nxt_end is not None and nxt_end > src_end:
+                        src_end = nxt_end
+                        changed = True
+    _process(frame, instructions, src_idx, src_end, indent, loops)
+    src = frame.pop()
+    if instructions[pat_idx + 1].name == "to_object":
+        expr = f"({{{', '.join(names)}}} = {src.text})"
+    else:
+        expr = f"[{', '.join(names)}] = {src.text}"
+    # continuation after the pattern body (past its drops) is a goto
+    # to the code after the source block, or a return of the
+    # assignment result still on the stack
+    if k < hi and instructions[k].name.startswith("goto"):
+        frame.stack.append(Expr(expr, 2))
+        return by_offset.get(instructions[k].operands[0], hi)
+    if k < hi and instructions[k].name in (
+            "return", "return_async", "return_undef"):
+        # emit here: linear flow after the return would fall into
+        # the source block that follows it
+        if instructions[k].name == "return_undef":
+            statements.append(expr + ";")
+            statements.append("return;")
+        else:
+            statements.append(f"return {expr};")
+        return src_end + 1
+    statements.append(expr + ";")
+    nxt_i = src_end + 1
+    if nxt_i < hi and instructions[nxt_i].name == "drop":
+        nxt_i += 1  # assignment result discarded
+    return nxt_i
+
+
 def _process(frame, instructions, lo, hi, indent, loops):
     """Process instructions[lo:hi], return statement lines (unindented
     relative to indent; caller adds padding for block contents)."""
@@ -727,101 +843,31 @@ def _process(frame, instructions, lo, hi, indent, loops):
             i = j
             continue
 
-        # assignment destructuring via goto: goto Lsrc; Lbody: dup;
-        # for_of_start; ...; iterator_close; ...; Lsrc: src; goto Lbody
+        # assignment destructuring via goto: goto Lsrc; Lpat: dup;
+        # for_of_start/to_object; ...; Lsrc: src; goto Lpat
         if ins.name.startswith("goto") and i + 2 < hi and \
                 instructions[i + 1].name == "dup" and \
-                instructions[i + 2].name == "to_object":
+                instructions[i + 2].name in ("to_object", "for_of_start"):
             src_idx = by_offset.get(ins.operands[0], hi)
-            names = []
-            j = i + 3
-            if j < hi and instructions[j].name == "object":
-                # rest element: excluded-keys object built first:
-                # object; (null; define_field 'x')*; swap; <fields>;
-                # object; copy_data_properties; put rest
-                j += 1
-                while j + 1 < hi and instructions[j].name == "null" and \
-                        instructions[j + 1].name == "define_field":
-                    j += 2
-                if j < hi and instructions[j].name == "swap":
-                    j += 1
-            while j + 2 < hi and instructions[j].name == "dup" and \
-                    instructions[j + 1].name.startswith("get_field"):
-                field = str(instructions[j + 1].operands[0])
-                target = _put_target(frame, instructions[j + 2])
-                names.append(field if field == target
-                             else f"{field}: {target}")
-                j += 3
-            if j + 2 < hi and instructions[j].name == "object" and \
-                    instructions[j + 1].name == "copy_data_properties":
-                target = _put_target(frame, instructions[j + 2])
-                if target:
-                    names.append(f"...{target}")
-                    j += 3
-            if names and src_idx < hi:
-                src_hi = src_idx
-                while src_hi < hi and not instructions[src_hi].name.startswith("goto"):
-                    src_hi += 1
-                _process(frame, instructions, src_idx, src_hi, indent, loops)
-                src = frame.pop()
-                expr = f"({{{', '.join(names)}}} = {src.text})"
-                # continuation after the pattern body (past its drops)
-                # is a goto to the code after the source block, or a
-                # return of the assignment result still on the stack
-                k = j
-                while k < hi and instructions[k].name == "drop":
-                    k += 1
-                if k < hi and instructions[k].name.startswith("goto"):
-                    frame.stack.append(Expr(expr, 2))
-                    i = by_offset.get(instructions[k].operands[0], hi)
-                elif k < hi and instructions[k].name in (
-                        "return", "return_async", "return_undef"):
-                    # emit here: linear flow after the return would
-                    # fall into the source block that follows it
-                    if instructions[k].name == "return_undef":
-                        statements.append(expr + ";")
-                        statements.append("return;")
-                    else:
-                        statements.append(f"return {expr};")
-                    i = src_hi + 1
-                else:
-                    statements.append(expr + ";")
-                    i = src_hi + 1
-                    if i < hi and instructions[i].name == "drop":
-                        i += 1  # assignment result discarded
-                continue
-        if ins.name.startswith("goto") and i + 2 < hi and \
-                instructions[i + 1].name == "dup" and \
-                instructions[i + 2].name == "for_of_start":
-            src_idx = by_offset.get(ins.operands[0], hi)
-            names, j = _array_pattern_names(
-                frame, instructions, i + 3, hi, indent, loops, by_offset)
-            if names and src_idx < hi:
-                src_hi = src_idx
-                while src_hi < hi and not instructions[src_hi].name.startswith("goto"):
-                    src_hi += 1
-                _process(frame, instructions, src_idx, src_hi, indent, loops)
-                src = frame.pop()
-                expr = f"[{', '.join(names)}] = {src.text}"
-                k = j + 1  # past iterator_close
-                while k < hi and instructions[k].name == "drop":
-                    k += 1
-                if k < hi and instructions[k].name.startswith("goto"):
-                    frame.stack.append(Expr(expr, 2))
-                    i = by_offset.get(instructions[k].operands[0], hi)
-                elif k < hi and instructions[k].name in (
-                        "return", "return_async", "return_undef"):
-                    if instructions[k].name == "return_undef":
-                        statements.append(expr + ";")
-                        statements.append("return;")
-                    else:
-                        statements.append(f"return {expr};")
-                    i = src_hi + 1
-                else:
-                    statements.append(expr + ";")
-                    i = src_hi + 1
-                    if i < hi and instructions[i].name == "drop":
-                        i += 1  # assignment result discarded
+            if src_idx < hi:
+                nxt_i = _assign_destructure(
+                    frame, instructions, i + 1, src_idx, hi, indent,
+                    loops, statements, by_offset)
+                if nxt_i is not None:
+                    i = nxt_i
+                    continue
+
+        # bare assignment-destructuring pattern: the entry goto was
+        # merged into a preceding jump (else branch, loop exit,
+        # ternary branch), so flow resumes at the pattern itself;
+        # the source block still follows the pattern and jumps back
+        if ins.name == "dup" and i + 1 < hi and \
+                instructions[i + 1].name in ("to_object", "for_of_start"):
+            nxt_i = _assign_destructure(
+                frame, instructions, i, None, hi, indent, loops,
+                statements, by_offset)
+            if nxt_i is not None:
+                i = nxt_i
                 continue
 
         # assignment destructuring: src; for_of_start; for_of_next; drop;
@@ -1775,6 +1821,223 @@ def _process_conditional(frame, instructions, i, hi, indent, loops,
             statements.append("}")
             return p - 1
 
+    # else branch is (or starts with) an assignment destructuring,
+    # or a ternary branch is one: the conditional jump targets the
+    # destructuring source block, and the pattern sits between the
+    # then branch's join goto and that source block:
+    #   if_* Lsrc; <then>; goto Ljoin; Lpat: dup; for_of_start; ...;
+    #   goto Lafter; Lsrc: <src>; goto Lpat; Lafter: ...; Ljoin:
+    # The else content is the pattern block through the join, not
+    # the source block alone.  When both branches leave one value
+    # and no statements it is a ternary whose else branch is the
+    # destructuring assignment.
+    for p in range(i + 1, target_idx - 1):
+        if instructions[p].name != "dup" or \
+                instructions[p + 1].name not in (
+                    "for_of_start", "to_object"):
+            continue
+        if instructions[p - 1].name in (
+                "return", "return_async", "return_undef", "throw") or \
+                (instructions[p - 1].name.startswith("goto")
+                 and instructions[p - 1].operands
+                 and _is_abrupt_target(
+                     loops, instructions[p - 1].operands[0])):
+            # then branch ends abruptly (break/continue/return), so
+            # there is no join goto before the pattern; code after
+            # the conditional is only reachable through the else
+            # branch, which therefore runs to the end of this block
+            join_offset = None
+            join_idx = hi
+            then_hi = p  # include the abrupt terminator itself
+        elif instructions[p - 1].name.startswith("goto") and \
+                instructions[p - 1].operands:
+            prev_offset = instructions[p - 1].operands[0]
+            if prev_offset > target:
+                join_offset = prev_offset
+            else:
+                # then branch is itself a destructuring assignment:
+                # the instruction before this pattern is its source
+                # block's goto back to the then pattern, and the
+                # join is this pattern's continuation goto target
+                prev_idx = by_offset.get(prev_offset)
+                if prev_idx is None or prev_idx + 1 >= p or \
+                        instructions[prev_idx].name != "dup" or \
+                        instructions[prev_idx + 1].name not in (
+                            "for_of_start", "to_object"):
+                    continue
+                join_offset = None
+                for k in range(p + 1, target_idx):
+                    if instructions[k].name.startswith("goto") and \
+                            instructions[k].operands and \
+                            instructions[k].operands[0] > target:
+                        join_offset = instructions[k].operands[0]
+                        break
+                if join_offset is None:
+                    continue
+            join_idx = by_offset.get(join_offset, hi)
+            then_hi = p - 1
+        else:
+            continue
+        if join_idx > hi or join_idx <= target_idx:
+            continue
+        pat_offset = instructions[p].offset
+        if not any(instructions[k].name.startswith("goto")
+                   and instructions[k].operands
+                   and instructions[k].operands[0] == pat_offset
+                   for k in range(target_idx, join_idx)):
+            continue
+        base_stack = list(frame.stack)
+        then_stmts = _process(frame, instructions, i + 1, then_hi,
+                              indent, loops)
+        then_stack = list(frame.stack)
+        frame.stack = list(base_stack)
+        else_stmts = _process(frame, instructions, p, join_idx,
+                              indent, loops)
+        else_stack = list(frame.stack)
+        if (not then_stmts and not else_stmts
+                and len(then_stack) == len(base_stack) + 1
+                and len(else_stack) == len(base_stack) + 1):
+            then_expr, else_expr = then_stack[-1], else_stack[-1]
+            if not is_false_jump:
+                then_expr, else_expr = else_expr, then_expr
+            frame.stack = base_stack + [Expr(
+                f"{cond.wrap(4)} ? {then_expr.text} : {else_expr.text}",
+                3)]
+            return join_idx
+        if not then_stmts and len(then_stack) == len(base_stack) + 1:
+            then_stmts = [then_stack[-1].text + ";"]
+        if not else_stmts and len(else_stack) == len(base_stack) + 1:
+            else_stmts = [else_stack[-1].text + ";"]
+        frame.stack = base_stack
+        cond_text = cond.text if is_false_jump else _negate(cond)
+        if not then_stmts and else_stmts:
+            flipped = _negate(cond) if is_false_jump else cond.text
+            statements.append(f"if ({flipped}) {{")
+            statements.extend("  " + s for s in else_stmts)
+            statements.append("}")
+        elif then_stmts and not else_stmts:
+            statements.append(f"if ({cond_text}) {{")
+            statements.extend("  " + s for s in then_stmts)
+            statements.append("}")
+        else:
+            statements.append(f"if ({cond_text}) {{")
+            statements.extend("  " + s for s in then_stmts)
+            statements.append("} else {")
+            statements.extend("  " + s for s in else_stmts)
+            statements.append("}")
+        return join_idx
+
+    # if/else followed by assignment destructuring: both branch
+    # join gotos merge into the destructuring entry, so the else
+    # branch ends in a goto to the source block and the pattern
+    # sits between that goto and the source block:
+    #   if_* Lelse; <then>; goto Lsrc; Lelse: <else>; goto Lsrc;
+    #   Lpat: dup; for_of_start; ...; Lsrc: <src>; goto Lpat
+    # The else branch ends before its trailing goto; resume at the
+    # pattern so the bare-pattern handler picks it up.
+    if target_idx > i + 1 and \
+            instructions[target_idx - 1].name.startswith("goto") and \
+            instructions[target_idx - 1].operands:
+        src_offset = instructions[target_idx - 1].operands[0]
+        src_idx = by_offset.get(src_offset)
+        if src_idx is not None and target_idx < src_idx < hi:
+            for p in range(target_idx + 1, src_idx - 1):
+                if instructions[p].name != "dup" or \
+                        instructions[p + 1].name not in (
+                            "for_of_start", "to_object") or \
+                        not instructions[p - 1].name.startswith("goto") or \
+                        not instructions[p - 1].operands or \
+                        instructions[p - 1].operands[0] != src_offset:
+                    continue
+                pat_offset = instructions[p].offset
+                if not any(instructions[k].name.startswith("goto")
+                           and instructions[k].operands
+                           and instructions[k].operands[0] == pat_offset
+                           for k in range(src_idx, hi)):
+                    continue
+                base_stack = list(frame.stack)
+                then_stmts = _process(frame, instructions, i + 1,
+                                      target_idx - 1, indent, loops)
+                frame.stack = list(base_stack)
+                else_stmts = _process(frame, instructions, target_idx,
+                                      p - 1, indent, loops)
+                frame.stack = base_stack
+                cond_text = cond.text if is_false_jump else _negate(cond)
+                if not then_stmts and else_stmts:
+                    flipped = _negate(cond) if is_false_jump \
+                        else cond.text
+                    statements.append(f"if ({flipped}) {{")
+                    statements.extend("  " + s for s in else_stmts)
+                    statements.append("}")
+                elif then_stmts and not else_stmts:
+                    statements.append(f"if ({cond_text}) {{")
+                    statements.extend("  " + s for s in then_stmts)
+                    statements.append("}")
+                else:
+                    statements.append(f"if ({cond_text}) {{")
+                    statements.extend("  " + s for s in then_stmts)
+                    statements.append("} else {")
+                    statements.extend("  " + s for s in else_stmts)
+                    statements.append("}")
+                return p
+
+    # ternary as a destructuring source: both branches end in a
+    # goto back to the pattern before this conditional:
+    #   Lpat: dup; for_of_start; ...; <cond>; if_* Lelse; <then>;
+    #   goto Lpat; Lelse: <else>; goto Lpat
+    if target_idx > i + 1 and \
+            instructions[target_idx - 1].name.startswith("goto") and \
+            instructions[target_idx - 1].operands:
+        join_offset = instructions[target_idx - 1].operands[0]
+        join_idx = by_offset.get(join_offset)
+        if join_offset < ins.offset and join_idx is not None and \
+                join_idx + 1 < len(instructions) and \
+                instructions[join_idx].name == "dup" and \
+                instructions[join_idx + 1].name in (
+                    "for_of_start", "to_object"):
+            else_end = None
+            for e in range(target_idx, min(hi + 1, len(instructions))):
+                if not instructions[e].name.startswith("goto") or \
+                        not instructions[e].operands or \
+                        instructions[e].operands[0] != join_offset:
+                    continue
+                if any(instructions[k].name.startswith(
+                        ("if_false", "if_true"))
+                        and instructions[k].operands
+                        and by_offset.get(instructions[k].operands[0], -1)
+                        > e
+                        for k in range(target_idx, e)):
+                    continue
+                else_end = e
+                break
+            if else_end is not None:
+                base_stack = list(frame.stack)
+                then_stmts = _process(frame, instructions, i + 1,
+                                      target_idx - 1, indent, loops)
+                then_stack = list(frame.stack)
+                frame.stack = list(base_stack)
+                else_stmts = _process(frame, instructions, target_idx,
+                                      else_end, indent, loops)
+                else_stack = list(frame.stack)
+                if (not then_stmts and not else_stmts
+                        and len(then_stack) == len(base_stack) + 1
+                        and len(else_stack) == len(base_stack) + 1):
+                    then_expr, else_expr = then_stack[-1], else_stack[-1]
+                    if not is_false_jump:
+                        then_expr, else_expr = else_expr, then_expr
+                    frame.stack = base_stack + [Expr(
+                        f"{cond.wrap(4)} ? {then_expr.text} : "
+                        f"{else_expr.text}", 3)]
+                    return else_end + 1
+                frame.stack = base_stack
+                cond_text = cond.text if is_false_jump else _negate(cond)
+                statements.append(f"if ({cond_text}) {{")
+                statements.extend("  " + s for s in then_stmts)
+                statements.append("} else {")
+                statements.extend("  " + s for s in else_stmts)
+                statements.append("}")
+                return else_end + 1
+
     # else branch? instruction right before target is goto past it
     else_end_idx = None
     then_hi = target_idx - 1
@@ -1968,6 +2231,25 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
         # code between the tail goto and the exit is jumped into
         # from before the loop (an else branch), not loop body
         body_end = back_idx
+    # loop followed by assignment destructuring: the exit jump
+    # merges into the destructuring entry, so it targets the source
+    # block and the pattern sits between the back goto and it:
+    #   Lhead: <cond>; if_* Lsrc; <body>; goto Lhead; Lpat: dup;
+    #   for_of_start; ...; goto Lafter; Lsrc: <src>; goto Lpat
+    # The pattern is not loop body; resume there after the loop.
+    resume_idx = end_idx
+    pat_idx = back_idx + 1
+    if end_idx < hi and pat_idx + 1 < end_idx and \
+            instructions[pat_idx].name == "dup" and \
+            instructions[pat_idx + 1].name in (
+                "for_of_start", "to_object") and \
+            any(instructions[k].name.startswith("goto")
+                and instructions[k].operands
+                and instructions[k].operands[0]
+                == instructions[pat_idx].offset
+                for k in range(end_idx, hi)):
+        body_end = back_idx
+        resume_idx = pat_idx
     # continue target: a jump inside the body landing in its tail;
     # the tail from there to the backward goto is the increment
     continue_offset = None
@@ -2086,7 +2368,7 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
             let_init_for = not any(
                 ins.name.startswith(("get_loc", "put_loc", "set_loc"))
                 and ins.operands and ins.operands[0] == idx
-                for ins in instructions[end_idx:])
+                for ins in instructions[resume_idx:])
     if len(increment_stmts) == 1 and (
             not tail_increment or let_init_for) and (
             init is not None or body_continues):
@@ -2105,7 +2387,7 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
         statements.append(f"while ({cond_text}) {{")
         statements.extend("  " + s for s in body)
         statements.append("}")
-    return end_idx
+    return resume_idx
 
 
 
