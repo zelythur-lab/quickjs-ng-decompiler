@@ -390,6 +390,8 @@ def parse(data: bytes) -> BytecodeFile:
     qjsc -b writes imported modules as separate objects back to back;
     the last one is the entry module.
     """
+    if not data:
+        raise ParseError("empty input: not a QuickJS-NG bytecode file")
     roots = []
     offset = 0
     version = checksum_ok = None

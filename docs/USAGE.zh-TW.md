@@ -35,11 +35,26 @@ qngdec app.qbc
 qngdec -d app.qbc
 ```
 
-還原結果印在螢幕上，要存檔用 shell 轉向：
+還原結果寫進檔案（`-o`／`--output`）：
 
 ```sh
-qngdec -d app.qbc > app.recovered.js
+qngdec -d -o app.recovered.js app.qbc
 ```
+
+也可以從 stdin 讀 bytecode（檔名給 `-`），例如接管線：
+
+```sh
+cat app.qbc | qngdec -d -
+```
+
+看版本：
+
+```sh
+qngdec --version
+```
+
+空檔、壞檔或不存在的檔案會印友善的 `error:` 訊息並以非零
+狀態結束，不會噴 traceback。
 
 ## 還原品質
 

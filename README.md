@@ -22,6 +22,9 @@ Requires Python 3.10+. No runtime dependencies.
 qjsc -b -s -s -o app.qbc app.js   # compile with QuickJS-NG, stripped
 qngdec app.qbc                    # disassemble: functions, constants, instructions
 qngdec -d app.qbc                 # decompile: print recovered JavaScript
+qngdec -d -o recovered.js app.qbc # decompile: write recovered JavaScript to a file
+cat app.qbc | qngdec -d -         # read bytecode from stdin
+qngdec --version                  # print version
 ```
 
 ### Example

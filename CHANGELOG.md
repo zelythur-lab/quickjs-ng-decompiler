@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.21.0
+
+- CLI: `-o`/`--output FILE` writes output to a file, `-` as the
+  input filename reads bytecode from stdin, and `--version`
+  prints the version.
+- Empty, malformed or missing input now fails with a friendly
+  `error:` message and a non-zero exit instead of a traceback
+  (including an `IndexError` the parser raised on empty input).
+
 ## 1.20.0
 
 - Official corpus baseline rises to 123/123: every official
