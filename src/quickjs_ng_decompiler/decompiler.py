@@ -446,24 +446,84 @@ def _with_body_end(frame, instructions, body_lo, hi, with_idx, by_offset):
     return end
 
 
+def _eval_ref_exprs(frame, instructions, lo, hi):
+    """Evaluate instructions[lo:hi] as reference subexpressions.
+
+    A member destructuring target pushes its object (and key)
+    before the value arrives, e.g. [o.x] = ... compiles to
+    get_var o; for_of_next; drop; put_field 'x'.  Those pushes
+    are a plain expression segment; recover them on a fresh stack.
+    Returns the list of Exprs, or None if the segment is not a
+    clean expression (statements, placeholders)."""
+    while lo < hi and instructions[lo].name == "drop":
+        lo += 1
+    if lo >= hi:
+        return []
+    saved = frame.stack
+    frame.stack = []
+    try:
+        statements = _process(frame, instructions, lo, hi, 0, [])
+        exprs = list(frame.stack)
+    finally:
+        frame.stack = saved
+    if statements or any(
+            "stack underflow" in e.text or "/* goto" in e.text
+            or "unsupported:" in e.text for e in exprs):
+        return None
+    return exprs
+
+
+def _member_target(frame, instructions, lo, hi, put_ins,
+                   private_name=None):
+    """Recover a member target text (o.x / o[k] / this.#x) from
+    the reference segment instructions[lo:hi] and its put op."""
+    exprs = _eval_ref_exprs(frame, instructions, lo, hi)
+    if exprs is None:
+        return None
+    if put_ins.name == "put_field" and len(exprs) == 1:
+        field = str(put_ins.operands[0])
+        if IDENT.match(field):
+            return f"{exprs[0].wrap(18)}.{field}"
+        return f"{exprs[0].wrap(18)}[{json.dumps(field)}]"
+    if put_ins.name == "put_array_el" and len(exprs) == 2:
+        return f"{exprs[0].wrap(18)}[{exprs[1].text}]"
+    if put_ins.name == "put_private_field" and len(exprs) == 1 \
+            and private_name:
+        return f"{exprs[0].wrap(18)}.{private_name}"
+    return None
+
+
 def _array_pattern_names(frame, instructions, j, hi, indent, loops,
                          by_offset):
     """Parse for_of_next/drop/put segments up to iterator_close.
 
     Returns (names, index_of_iterator_close). Handles holes, rest
     elements (array_from 0) and defaults (dup; is_undefined;
-    if_false L; drop; <default>; L: put_x).
+    if_false L; drop; <default>; L: put_x).  Member targets
+    ([o.x, a[0]] = ...) push the reference before for_of_next
+    and store with put_field/put_array_el/put_private_field.
     """
     names = []
     pending_default = None
     rest_next = False
     element_open = False
     filled = True
+    ref_lo = j
+    pending_ref = None
     while j < hi and instructions[j].name != "iterator_close":
         ins = instructions[j]
         if ins.name == "for_of_next":
             if element_open and not filled:
                 names.append("")
+            # reference segment for this element sits before the
+            # for_of_next; a rest element's segment ends with the
+            # array_from 0; push_0 rest marker instead
+            ref_hi = j
+            if rest_next and ref_hi - ref_lo >= 2 \
+                    and instructions[ref_hi - 2].name == "array_from" \
+                    and instructions[ref_hi - 1].name == "push_0":
+                ref_hi -= 2
+            pending_ref = (ref_lo, ref_hi)
             element_open = True
             filled = False
             j += 1
@@ -489,7 +549,9 @@ def _array_pattern_names(frame, instructions, j, hi, indent, loops,
                 pattern, default, next_idx, _skip = parsed
                 names.append(f"{pattern} = {default}")
                 filled = True
+                pending_ref = None
                 j = next_idx
+                ref_lo = j
                 continue
         if ins.name in ("to_object", "for_of_start") and element_open \
                 and not filled:
@@ -498,13 +560,37 @@ def _array_pattern_names(frame, instructions, j, hi, indent, loops,
             if parsed is not None:
                 names.append(parsed[0])
                 filled = True
+                pending_ref = None
                 j = parsed[1]
+                ref_lo = j
                 continue
         if ins.name == "array_from" and ins.operands and \
-                ins.operands[0] == 0:
+                ins.operands[0] == 0 and j + 2 < hi \
+                and instructions[j + 1].name == "push_0" \
+                and instructions[j + 2].name == "for_of_next":
+            # rest marker; a bare [] as a member object ([[].x])
+            # is array_from 0 without the push_0/for_of_next tail
             rest_next = True
-        elif ins.name.startswith("put_"):
-            target = _put_target(frame, ins) or "/* ? */"
+        elif ins.name.startswith("put_") and element_open \
+                and not filled:
+            # a put_ inside the next element's reference segment
+            # (before its for_of_next) is not the element store
+            if ins.name in ("put_field", "put_array_el",
+                            "put_private_field"):
+                private = None
+                if ins.name == "put_private_field" and j > 0 \
+                        and instructions[j - 1].name.startswith(
+                            "get_var_ref"):
+                    private = frame.var_ref_name(
+                        instructions[j - 1].operands[0])
+                target = None
+                if pending_ref is not None:
+                    target = _member_target(
+                        frame, instructions, pending_ref[0],
+                        pending_ref[1], ins, private)
+                target = target or "/* ? */"
+            else:
+                target = _put_target(frame, ins) or "/* ? */"
             text = f"...{target}" if rest_next else target
             if pending_default is not None:
                 text += f" = {pending_default}"
@@ -512,6 +598,8 @@ def _array_pattern_names(frame, instructions, j, hi, indent, loops,
             filled = True
             rest_next = False
             pending_default = None
+            pending_ref = None
+            ref_lo = j + 1
         j += 1
     if element_open and not filled:
         names.append("")
@@ -537,39 +625,22 @@ def _assign_destructure(frame, instructions, pat_idx, src_idx, hi,
             and instructions[k].operands[0] == pat_offset
             for k in range(pat_idx + 1, hi)):
         return None
+    pattern_text = None
     if instructions[pat_idx + 1].name == "to_object":
-        names = []
-        j = pat_idx + 2
-        if j < hi and instructions[j].name == "object":
-            # rest element: excluded-keys object built first:
-            # object; (null; define_field 'x')*; swap; <fields>;
-            # object; copy_data_properties; put rest
-            j += 1
-            while j + 1 < hi and instructions[j].name == "null" and \
-                    instructions[j + 1].name == "define_field":
-                j += 2
-            if j < hi and instructions[j].name == "swap":
-                j += 1
-        while j + 2 < hi and instructions[j].name == "dup" and \
-                instructions[j + 1].name.startswith("get_field"):
-            field = str(instructions[j + 1].operands[0])
-            target = _put_target(frame, instructions[j + 2])
-            names.append(field if field == target
-                         else f"{field}: {target}")
-            j += 3
-        if j + 2 < hi and instructions[j].name == "object" and \
-                instructions[j + 1].name == "copy_data_properties":
-            target = _put_target(frame, instructions[j + 2])
-            if target:
-                names.append(f"...{target}")
-                j += 3
-        k = j
+        parsed = _parse_pattern(
+            frame, instructions, pat_idx + 1, by_offset)
+        if parsed is None:
+            return None
+        pattern_text, k = parsed
+        names = [pattern_text]
     else:
         names, j = _array_pattern_names(
             frame, instructions, pat_idx + 2, hi, indent, loops,
             by_offset)
         k = j + 1  # past iterator_close
-    if not names:
+        if not names and j == pat_idx + 2:
+            pattern_text = "[]"  # empty pattern still checks src
+    if not names and pattern_text is None:
         return None
     while k < hi and instructions[k].name == "drop":
         k += 1
@@ -608,7 +679,7 @@ def _assign_destructure(frame, instructions, pat_idx, src_idx, hi,
     _process(frame, instructions, src_idx, src_end, indent, loops)
     src = frame.pop()
     if instructions[pat_idx + 1].name == "to_object":
-        expr = f"({{{', '.join(names)}}} = {src.text})"
+        expr = f"({pattern_text} = {src.text})"
     else:
         expr = f"[{', '.join(names)}] = {src.text}"
     # continuation after the pattern body (past its drops) is a goto
@@ -2193,23 +2264,55 @@ def _process_loop(frame, instructions, head_idx, back_gotos, hi, indent,
                 or ins.operands[0] < head_offset):
             cond_jump_idx = idx
             break
-    if cond_jump_idx is None:
-        # infinite loop: for (;;) { body }
-        body = _process(frame, instructions, head_idx, back_idx, indent,
-                        loops + [{"head": head_offset, "end": -1,
-                                  "continue": head_offset}])
+    def emit_infinite():
+        # break target: nearest jump out past the tail goto
+        exits = [instructions[k].operands[0]
+                 for k in range(head_idx, back_idx)
+                 if _is_jump(instructions[k].name)
+                 and instructions[k].operands
+                 and instructions[k].operands[0]
+                 > instructions[back_idx].offset]
+        body = _process(
+            frame, instructions, head_idx, back_idx, indent,
+            loops + [{"head": head_offset,
+                      "end": min(exits) if exits else -1,
+                      "continue": head_offset}])
         statements.append("for (;;) {")
         statements.extend("  " + s for s in body)
         statements.append("}")
         return back_idx + 1
+
+    if cond_jump_idx is None:
+        # infinite loop: for (;;) { body }
+        return emit_infinite()
 
     cond_jump = instructions[cond_jump_idx]
     end_offset = cond_jump.operands[0]
     end_idx = by_offset.get(end_offset, hi) \
         if end_offset > instructions[back_idx].offset else back_idx + 1
 
-    # evaluate condition expression
-    _process(frame, instructions, head_idx, cond_jump_idx, indent, loops)
+    # Evaluate the head segment as the condition.  A while(1) /
+    # for(;;) loop has no condition jump at the head, so the
+    # first exit jump is a break inside the body and the head
+    # segment contains whole statements (i++; if (...) break;):
+    # mistaking that break for the loop condition drops the body
+    # statements.  A real condition is a bare expression and
+    # produces no statements.
+    snapshot = (list(frame.stack), dict(frame.declared),
+                set(frame.local_declared), frame.skip_drops,
+                set(frame.skip_indices), dict(frame.loc_rename),
+                set(frame.pending_decl), dict(frame.var_ref_rename),
+                dict(frame.arg_rename), set(frame.emitted_funcs),
+                list(frame.statements))
+    cond_stmts = _process(frame, instructions, head_idx,
+                          cond_jump_idx, indent, loops)
+    if cond_stmts:
+        (frame.stack, frame.declared, frame.local_declared,
+         frame.skip_drops, frame.skip_indices, frame.loc_rename,
+         frame.pending_decl, frame.var_ref_rename,
+         frame.arg_rename, frame.emitted_funcs,
+         frame.statements) = snapshot
+        return emit_infinite()
     cond = frame.pop()
     if cond_jump.name.startswith("if_true"):
         cond_text = _negate(cond)
@@ -2404,6 +2507,99 @@ def _default_expr_text(frame, instructions, lo, hi):
         frame.stack = saved
 
 
+def _object_member_field(frame, instructions, j, by_offset):
+    """Parse a member-target object pattern field at dup.
+
+    Shape: dup; <obj>; swap; get_field 'p'; [default]; put_field
+    'x'  -- or <obj>; <key>; rot3l; get_field 'p'; put_array_el,
+    or swap form ending get_var_ref #x; put_private_field.
+    Returns (field_text, index_after_put) or None."""
+    hi = len(instructions)
+    for k in range(j + 2, min(hi - 1, j + 128)):
+        if instructions[k].name not in ("swap", "rot3l"):
+            continue
+        get_ins = instructions[k + 1]
+        if not get_ins.name.startswith("get_field") or \
+                get_ins.name.startswith("get_field2"):
+            continue
+        field = str(get_ins.operands[0])
+        m = k + 2
+        default = None
+        if m + 3 < hi and instructions[m].name == "dup" and \
+                instructions[m + 1].name == "is_undefined" and \
+                instructions[m + 2].name.startswith("if_false") and \
+                instructions[m + 3].name == "drop":
+            target_idx = by_offset.get(instructions[m + 2].operands[0])
+            if target_idx is None:
+                continue
+            default = _default_expr_text(
+                frame, instructions, m + 4, target_idx)
+            if default is None:
+                continue
+            m = target_idx
+        private = None
+        if m + 1 < hi and instructions[m].name.startswith(
+                "get_var_ref") and \
+                instructions[m + 1].name == "put_private_field":
+            private = frame.var_ref_name(instructions[m].operands[0])
+            put_ins, end = instructions[m + 1], m + 2
+        elif m < hi and instructions[m].name in (
+                "put_field", "put_array_el"):
+            put_ins, end = instructions[m], m + 1
+        else:
+            continue
+        if (instructions[k].name == "rot3l") != \
+                (put_ins.name == "put_array_el"):
+            continue
+        target = _member_target(
+            frame, instructions, j + 1, k, put_ins, private)
+        if target is None:
+            continue
+        text = f"{field}: {target}"
+        if default is not None:
+            text += f" = {default}"
+        return text, end
+    return None
+
+
+def _object_rest_target(frame, instructions, j):
+    """Parse an object pattern rest element at j.
+
+    Shape: [<ref>;] object; copy_data_properties; put_x, where a
+    member rest target (({p: a, ...o.rest} = ...)) pushes its
+    reference before the object.  Returns (text, index_after_put)
+    or None."""
+    hi = len(instructions)
+    if j >= hi or instructions[j].name in ("dup", "drop") or \
+            instructions[j].name.startswith("get_field"):
+        return None
+    for m in range(j, min(hi - 1, j + 128)):
+        if instructions[m].name != "object" or \
+                instructions[m + 1].name != "copy_data_properties":
+            continue
+        k = m + 2
+        private = None
+        if k + 1 < hi and instructions[k].name.startswith(
+                "get_var_ref") and \
+                instructions[k + 1].name == "put_private_field":
+            private = frame.var_ref_name(instructions[k].operands[0])
+            put_ins, end = instructions[k + 1], k + 2
+        elif k < hi and instructions[k].name.startswith("put_"):
+            put_ins, end = instructions[k], k + 1
+        else:
+            continue
+        if end >= hi or instructions[end].name != "drop":
+            continue
+        if m == j:
+            target = _put_target(frame, put_ins)
+        else:
+            target = _member_target(
+                frame, instructions, j, m, put_ins, private)
+        if target:
+            return f"...{target}", end
+    return None
+
+
 def _parse_pattern(frame, instructions, p, by_offset):
     """Parse a destructuring pattern starting at to_object/for_of_start.
 
@@ -2438,27 +2634,56 @@ def _parse_pattern(frame, instructions, p, by_offset):
         return None
     names = []
     j = p + 1
+    if j + 1 < len(instructions) and instructions[j].name == "object" \
+            and instructions[j + 1].name == "swap":
+        # {...rest} with no excluded fields:
+        # to_object; object; swap; [<ref>;] object;
+        # copy_data_properties; put rest; drop; drop
+        rest = _object_rest_target(frame, instructions, j + 2)
+        if rest is None:
+            return None
+        end = rest[1]
+        while end < len(instructions) \
+                and instructions[end].name == "drop":
+            end += 1
+        return "{" + rest[0] + "}", end
+    if j < len(instructions) and instructions[j].name == "object":
+        # rest with excluded fields: object; (null; define_field
+        # 'x')*; swap; <fields>; [<ref>;] object;
+        # copy_data_properties; put rest; drop; drop
+        k = j + 1
+        while k + 1 < len(instructions) \
+                and instructions[k].name == "null" \
+                and instructions[k + 1].name == "define_field":
+            k += 2
+        if k > j + 1 and k < len(instructions) \
+                and instructions[k].name == "swap":
+            j = k + 1
     while j < len(instructions):
         cur = instructions[j]
         if cur.name == "drop":
             return "{" + ", ".join(names) + "}", j + 1
-        if cur.name == "object" and not names and j + 3 < len(instructions) \
-                and instructions[j + 1].name == "swap" \
-                and instructions[j + 2].name == "object" \
-                and instructions[j + 3].name == "copy_data_properties":
-            # {...rest} with no excluded fields:
-            # to_object; object; swap; object; copy_data_properties;
-            # put_loc rest; drop; drop
-            k = j + 4
-            if k < len(instructions) and \
-                    instructions[k].name.startswith("put_"):
-                target = _put_target(frame, instructions[k])
-                if target is not None and k + 1 < len(instructions) \
-                        and instructions[k + 1].name == "drop":
-                    names.append(f"...{target}")
-                    j = k + 2
-                    continue
-            return None
+        if cur.name == "dup" and j + 1 < len(instructions) and not (
+                instructions[j + 1].name.startswith("get_field")
+                and not instructions[j + 1].name.startswith(
+                    "get_field2")):
+            # member target field: dup; <ref>; swap/rot3l; ...
+            member = _object_member_field(
+                frame, instructions, j, by_offset)
+            if member is None:
+                return None
+            names.append(member[0])
+            j = member[1]
+            continue
+        if cur.name != "dup" and not cur.name.startswith("get_field"):
+            rest = _object_rest_target(frame, instructions, j)
+            if rest is not None:
+                names.append(rest[0])
+                end = rest[1]
+                while end < len(instructions) \
+                        and instructions[end].name == "drop":
+                    end += 1
+                return "{" + ", ".join(names) + "}", end
         if cur.name.startswith("get_field2"):
             field = str(cur.operands[0])
             j += 1
